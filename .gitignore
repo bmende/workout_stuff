@@ -1,0 +1,36 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.venv/
+
+# Private local application state and data
+.coaching/
+data/
+*.sqlite
+*.sqlite3
+*.db
+*.fit
+*.fit.gz
+*.FIT
+*.FIT.GZ
+*.zip
+exports/
+raw/
+tokens/
+secrets/
+*.token
+*.pem
+.env
+.env.*
+
+# Never commit personal coaching handoffs or original activity exports
+*coach*-context*.md
+*handoff*.md
+
+# Editor and build outputs
+.idea/
+build/
+dist/
+*.egg-info/

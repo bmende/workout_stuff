@@ -1,0 +1,207 @@
+"""Command-line interface; data mutations take the shared exclusive lock."""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+import json
+import os
+import sys
+import webbrowser
+from pathlib import Path
+
+from .authorization import AuthorizationError, authorize_strava
+from .config import ConfigurationError, Settings, configure_strava_credentials
+from .fit import import_fit, review_fit
+from .locks import exclusive_lock
+from .oauth import TokenStore
+from .privacy import main as check_private_artifacts
+from .storage import Store
+from .sync import Scheduler
+
+
+def parser() -> argparse.ArgumentParser:
+    result = argparse.ArgumentParser(prog="coaching", description="Private local activity review")
+    result.add_argument(
+        "--data-dir", type=Path, help="private data directory (default: COACHING_DATA_DIR)"
+    )
+    sub = result.add_subparsers(dest="command", required=True)
+    sub.add_parser("init", help="create private data directory and SQLite schema")
+    sub.add_parser("status", help="show local status without provider calls")
+    fit_import = sub.add_parser("import-fit", help="import an explicit local FIT or FIT.GZ file")
+    fit_import.add_argument("path", type=Path)
+    fit_review = sub.add_parser("review-fit", help="review a stored original FIT by SHA-256")
+    fit_review.add_argument("sha256")
+    sub.add_parser("totals", help="show explicitly linked canonical activity totals")
+    sync_enable = sub.add_parser(
+        "sync-enable", help="enable a provider for externally scheduled sync"
+    )
+    sync_enable.add_argument("provider", choices=("strava", "coros"))
+    sync_disable = sub.add_parser("sync-disable", help="disable provider scheduled sync")
+    sync_disable.add_argument("provider", choices=("strava", "coros"))
+    sub.add_parser("sync-run-due", help="perform due enabled syncs; requires configured providers")
+    strava_authorize = sub.add_parser(
+        "strava-authorize", help="open Strava read-only OAuth consent in a browser"
+    )
+    strava_authorize.add_argument(
+        "--print-url", action="store_true", help="print consent URL instead of opening a browser"
+    )
+    strava_authorize.add_argument(
+        "--configure",
+        action="store_true",
+        help="prompt for missing Strava application client credentials before authorization",
+    )
+    sub.add_parser("coros-connect", help="show documented COROS MCP connection guidance")
+    sub.add_parser("check-private-artifacts", help="fail on private Git candidate paths")
+    return result
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parser().parse_args(argv)
+    if args.command == "check-private-artifacts":
+        return check_private_artifacts()
+    settings = Settings.from_environment()
+    if args.data_dir:
+        settings = type(settings)(
+            args.data_dir.expanduser(),
+            settings.timezone,
+            settings.strava_client_id,
+            settings.strava_client_secret,
+            settings.coros_allowed_hosts,
+        )
+    settings.initialize()
+    store = Store(settings.database_path)
+    store.migrate()
+    if args.command == "init":
+        print(
+            json.dumps(
+                {
+                    "data_dir": str(settings.data_dir),
+                    "database": str(settings.database_path),
+                    "timezone": settings.timezone.key,
+                },
+                sort_keys=True,
+            )
+        )
+        return 0
+    if args.command == "strava-authorize":
+        if not settings.strava_client_id or not settings.strava_client_secret:
+            if not args.configure:
+                print(
+                    "Strava authorization requires a client ID and client secret. "
+                    "Use --configure to enter them locally.",
+                    file=sys.stderr,
+                )
+                return 2
+            client_id = input("Strava application client ID: ").strip()
+            client_secret = getpass.getpass("Strava application client secret (hidden): ").strip()
+            try:
+                config_path = os.environ.get("COACHING_CONFIG_PATH")
+                secrets_path = os.environ.get("COACHING_SECRETS_PATH")
+                configure_strava_credentials(
+                    client_id,
+                    client_secret,
+                    config_path=Path(config_path).expanduser() if config_path else None,
+                    secrets_path=Path(secrets_path).expanduser() if secrets_path else None,
+                )
+                loaded_settings = Settings.from_environment()
+                settings = type(settings)(
+                    settings.data_dir,
+                    loaded_settings.timezone,
+                    loaded_settings.strava_client_id,
+                    loaded_settings.strava_client_secret,
+                    loaded_settings.coros_allowed_hosts,
+                )
+            except ConfigurationError as exc:
+                print(f"Strava setup failed: {exc}", file=sys.stderr)
+                return 2
+        try:
+            opener = (lambda url: False) if args.print_url else webbrowser.open
+            result = authorize_strava(
+                client_id=settings.strava_client_id,
+                client_secret=settings.strava_client_secret,
+                tokens=TokenStore(settings.token_path),
+                open_browser=opener,
+            )
+        except AuthorizationError as exc:
+            print(f"Strava authorization failed: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps({"provider": result.provider, "granted_scopes": result.granted_scopes}))
+        return 0
+    if args.command == "coros-connect":
+        print(
+            json.dumps(
+                {
+                    "provider": "coros",
+                    "mcp_endpoint": "https://mcp.coros.com/mcp",
+                    "status": "manual_oauth_client_setup_required",
+                    "detail": (
+                        "COROS documents OAuth through MCP but does not publish standalone "
+                        "authorization or token endpoints."
+                    ),
+                },
+                sort_keys=True,
+            )
+        )
+        return 0
+    if args.command == "status":
+        print(
+            json.dumps(
+                {
+                    "data_dir": str(settings.data_dir),
+                    "timezone": settings.timezone.key,
+                    "providers": {"strava": bool(settings.strava_client_id), "coros": False},
+                },
+                sort_keys=True,
+            )
+        )
+        return 0
+    if args.command == "import-fit":
+        with exclusive_lock(settings.data_dir / ".writer.lock"):
+            digest, stored = import_fit(args.path, settings.data_dir / "raw")
+            inserted = store.store_original_file(
+                digest,
+                str(stored.relative_to(settings.data_dir)),
+                "local_fit",
+                stored.stat().st_size,
+                "fitdecode",
+            )
+        print(json.dumps({"sha256": digest, "path": str(stored), "new": inserted}, sort_keys=True))
+        return 0
+    if args.command == "review-fit":
+        raw_dir = settings.data_dir / "raw"
+        candidates = (raw_dir / f"{args.sha256}.fit", raw_dir / f"{args.sha256}.fit.gz")
+        path = next((candidate for candidate in candidates if candidate.exists()), candidates[0])
+        review = review_fit(path, args.sha256)
+        print(
+            json.dumps(
+                {
+                    "kind": review.kind,
+                    "metrics": review.metrics,
+                    "coverage": review.coverage,
+                    "limitations": review.limitations,
+                    "provenance": review.provenance,
+                },
+                sort_keys=True,
+                default=str,
+            )
+        )
+        return 0
+    if args.command == "totals":
+        print(json.dumps(store.sport_totals(), sort_keys=True))
+        return 0
+    scheduler = Scheduler(store, settings.data_dir / ".writer.lock")
+    if args.command in {"sync-enable", "sync-disable"}:
+        scheduler.set_enabled(args.provider, args.command == "sync-enable")
+        print(json.dumps({"provider": args.provider, "enabled": args.command == "sync-enable"}))
+        return 0
+    if args.command == "sync-run-due":
+        # Provider jobs remain absent until their authorization and configuration
+        # are complete.
+        print(json.dumps(scheduler.run_due({}), sort_keys=True))
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

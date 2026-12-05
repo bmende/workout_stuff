@@ -1,0 +1,11 @@
+# Copy to ~/.config/running-coach/config.toml or select with COACHING_CONFIG_PATH.
+# Do not place client secrets or OAuth tokens in this file.
+
+[data]
+# directory = "~/.local/share/running-coach"
+
+[display]
+# timezone = "America/New_York"
+
+[strava]
+# client_id = "your Strava application client ID"

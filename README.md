@@ -1,0 +1,171 @@
+# Running Coach
+
+A **private, single-user, local-first** command-line foundation for importing
+and reviewing activity data. It is deliberately read-only with respect to
+Strava and COROS. It stores raw provider responses and original activity files
+in a private local data directory, then produces reproducible, deterministic
+reviews. This initial milestone does not run a web service, write to providers,
+or deploy to BeanLab.
+
+> Personal coaching notes and handoff materials are private. Keep them out of
+> fixtures, logs, issues, and commits.
+
+## Local setup
+
+Requires Python 3.11+. Create a virtual environment and install the package:
+
+```bash
+python -m venv .venv
+. .venv/bin/activate
+python -m pip install -e '.[dev]'
+coaching --data-dir ~/.local/share/running-coach init
+pytest
+```
+
+`COACHING_DATA_DIR` selects the private data directory (default
+`~/.local/share/running-coach`); it and subdirectories are owner-only. SQLite,
+raw payloads/FIT files, reports, and durable rotating token state live there.
+The local CLI is a **single writer**: do not run sync/import commands concurrently.
+Back up the entire private data directory—including SQLite, `raw/`, and
+`tokens/`—and test restoration. A local disk or Kubernetes local-path volume
+is not a backup.
+
+`America/New_York` is the display timezone by default. Stored timestamps are
+UTC and values use SI units internally.
+
+## Safety and Git hygiene
+
+Before every commit run:
+
+```bash
+coaching check-private-artifacts
+```
+
+It rejects candidate Git paths for the private handoff, raw activity files,
+databases, exports, credentials, and tokens. It checks Git's candidate path
+list, including forced-added ignored files. It prints paths only. A non-Git
+directory is reported as a failure because no tracking check is possible.
+
+Secrets belong in environment variables or an owner-only file outside the
+repository. Refresh-token rotation requires writable durable storage; a
+read-only mounted Kubernetes Secret cannot serve as the token database.
+
+## Configuration and provider authorization
+
+Non-secret preferences can be stored in `~/.config/running-coach/config.toml`;
+start from [`config.example.toml`](config.example.toml). Put the Strava client
+secret only in `~/.config/running-coach/secrets.toml`, set its permission to
+`0600`, and keep it outside the repository:
+
+```toml
+# ~/.config/running-coach/config.toml
+[strava]
+client_id = "your Strava application client ID"
+
+# ~/.config/running-coach/secrets.toml (chmod 600)
+[strava]
+client_secret = "your Strava application client secret"
+```
+
+`STRAVA_CLIENT_ID` and `STRAVA_CLIENT_SECRET` environment variables override
+those files. `COACHING_CONFIG_PATH` and `COACHING_SECRETS_PATH` select alternate
+paths. OAuth access and refresh tokens are application-managed in the private,
+writable data directory; never add them to either config file.
+
+Register a localhost or `127.0.0.1` callback domain in the Strava application,
+then explicitly start the browser-consent flow. On first use, the setup wizard
+can safely prompt for the application credentials (the secret input is hidden):
+
+```bash
+coaching strava-authorize --configure
+# Prints the URL rather than asking the desktop browser to open it:
+coaching strava-authorize --configure --print-url
+```
+
+After initial setup, use `coaching strava-authorize` without `--configure`.
+
+The command requests only `read` and `activity:read_all`; it validates a
+single-use callback state and granted scopes, then atomically stores the returned
+tokens. Do not enter a Strava or COROS account password in this application.
+
+COROS documents OAuth through its MCP endpoint (`https://mcp.coros.com/mcp`) but
+does not publish standalone authorization/token endpoints. Run `coaching
+coros-connect` for the current boundary; it does not invent an endpoint or make
+a network request. A compatible MCP OAuth client must complete COROS's documented
+connection flow before COROS commands can be activated.
+
+## Current commands
+
+```bash
+coaching init
+coaching status
+coaching import-fit /private/path/activity.fit
+coaching review-fit SHA256
+coaching totals
+coaching strava-authorize
+coaching coros-connect
+coaching check-private-artifacts
+```
+
+The service modules implement provider authorization state validation, atomic
+rotating-token storage, read-only Strava API access, COROS MCP schema discovery,
+safe FIT download policy, local FIT import, deterministic FIT/stream review,
+and provenance-only comparison. No command sends data to a model provider.
+
+Scheduled work is disabled by default. An external scheduler—not this program—
+must invoke it, for example:
+
+```cron
+15 * * * * /path/to/venv/bin/coaching --data-dir /private/data sync-run-due
+```
+
+Enable a provider only after its authorization/configuration is complete:
+
+```bash
+coaching sync-enable strava
+coaching sync-disable strava
+coaching sync-run-due
+```
+
+An enabled provider without a configured job reports `not_configured`; it does
+not make a network request or claim a successful sync.
+
+## Provider and deployment boundaries
+
+Strava access uses read-only OAuth scopes (including `activity:read_all` only
+when granted). COROS uses its documented MCP endpoint and live tool discovery;
+the application never invents endpoints or exposes provider write tools.
+Provider data and original FIT availability can differ; COROS-delivered FIT is
+labeled as COROS-provided, not presumed to be an original device file.
+
+## Container use
+
+Build and run locally with a mounted owner-controlled data directory:
+
+```bash
+docker build -t running-coach:local .
+docker run --rm -v "$HOME/.local/share/running-coach:/data" running-coach:local init
+docker run --rm -v "$HOME/.local/share/running-coach:/data" running-coach:local status
+```
+
+The image runs as UID 10001, not root. The mounted directory must be writable
+by that user (or be pre-owned/permissioned accordingly). `test_container_persistence`
+automatically builds/runs this flow when the executing user can access Docker;
+it skips when Docker is unavailable. Never mount a read-only Secret as token
+state because refresh-token rotation requires a writable durable store.
+
+For eventual BeanLab use, run one writer with durable writable private storage
+and coordination before adding independent workers. BeanLab manifests are out
+of scope now; no cluster is contacted by this project.
+
+## Manual live verification
+
+No real provider request is made by tests. Once you explicitly authorize it,
+perform `live_provider_smoke` using a Strava activity, a COROS native run, and
+a Wahoo-synced ride with **explicitly confirmed IDs**. Record whether COROS
+shows the activity and returns a FIT, plus field/stream/lap timing limitations.
+Do not put IDs, tokens, raw payloads, or FIT files in Git or public logs. If
+authorization, activity visibility, or FIT access is unavailable, record it as
+a named blocker—not a passing verification.
+
+See `docs/metrics.md` for deterministic review contracts and limitations.

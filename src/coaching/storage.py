@@ -1,0 +1,210 @@
+"""SQLite storage. The first milestone supports one writing process at a time."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+
+SCHEMA_VERSION = 1
+
+_SCHEMA = """
+PRAGMA foreign_keys = ON;
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    version INTEGER PRIMARY KEY,
+    applied_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS activities (
+    id INTEGER PRIMARY KEY,
+    sport_class TEXT NOT NULL DEFAULT 'unknown',
+    started_at_utc TEXT,
+    distance_m REAL,
+    explicit_link_key TEXT UNIQUE,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS source_records (
+    id INTEGER PRIMARY KEY,
+    activity_id INTEGER REFERENCES activities(id),
+    provider TEXT NOT NULL,
+    external_id TEXT NOT NULL,
+    sport TEXT,
+    started_at_utc TEXT,
+    distance_m REAL,
+    raw_json TEXT NOT NULL,
+    fetched_at TEXT NOT NULL,
+    UNIQUE(provider, external_id)
+);
+CREATE TABLE IF NOT EXISTS original_files (
+    sha256 TEXT PRIMARY KEY,
+    activity_id INTEGER REFERENCES activities(id),
+    source TEXT NOT NULL,
+    relative_path TEXT NOT NULL UNIQUE,
+    acquired_at TEXT NOT NULL,
+    parser_version TEXT,
+    bytes INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS source_links (
+    source_record_id INTEGER PRIMARY KEY REFERENCES source_records(id),
+    activity_id INTEGER NOT NULL REFERENCES activities(id),
+    confirmed_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS state (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sync_attempts (
+    provider TEXT PRIMARY KEY,
+    next_due_at TEXT,
+    retry_after_at TEXT,
+    checkpoint_json TEXT NOT NULL DEFAULT '{}',
+    enabled INTEGER NOT NULL DEFAULT 0
+);
+"""
+
+
+def utc_now() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+class Store:
+    def __init__(self, path: Path):
+        self.path = path
+
+    def migrate(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        newly_created = not self.path.exists()
+        with self.connection() as connection:
+            connection.executescript(_SCHEMA)
+            connection.execute(
+                "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)",
+                (SCHEMA_VERSION, utc_now()),
+            )
+        if newly_created:
+            self.path.chmod(0o600)
+
+    @contextmanager
+    def connection(self) -> Iterator[sqlite3.Connection]:
+        connection = sqlite3.connect(self.path)
+        try:
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA journal_mode=WAL")
+            connection.execute("PRAGMA busy_timeout=5000")
+            yield connection
+            connection.commit()
+        except BaseException:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    def upsert_source(
+        self,
+        provider: str,
+        external_id: str,
+        payload: dict,
+        *,
+        sport: str | None = None,
+        started_at_utc: str | None = None,
+        distance_m: float | None = None,
+    ) -> int:
+        """Idempotently persist a source record without guessing a cross-source link."""
+        with self.connection() as db:
+            db.execute(
+                """INSERT INTO source_records(
+                    provider, external_id, sport, started_at_utc, distance_m, raw_json, fetched_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(provider, external_id) DO UPDATE SET
+                    sport=excluded.sport,
+                    started_at_utc=excluded.started_at_utc,
+                    distance_m=excluded.distance_m,
+                    raw_json=excluded.raw_json,
+                    fetched_at=excluded.fetched_at""",
+                (
+                    provider,
+                    str(external_id),
+                    sport,
+                    started_at_utc,
+                    distance_m,
+                    json.dumps(payload, sort_keys=True),
+                    utc_now(),
+                ),
+            )
+            row = db.execute(
+                "SELECT id FROM source_records WHERE provider=? AND external_id=?",
+                (provider, str(external_id)),
+            ).fetchone()
+            return int(row["id"])
+
+    def store_original_file(
+        self,
+        sha256: str,
+        relative_path: str,
+        source: str,
+        byte_count: int,
+        parser_version: str | None,
+    ) -> bool:
+        """Persist original-file provenance once; ``False`` means known content."""
+        with self.connection() as db:
+            cursor = db.execute(
+                """INSERT OR IGNORE INTO original_files(
+                    sha256, relative_path, source, acquired_at, parser_version, bytes
+                ) VALUES (?, ?, ?, ?, ?, ?)""",
+                (sha256, relative_path, source, utc_now(), parser_version, byte_count),
+            )
+            return cursor.rowcount == 1
+
+    def create_activity(
+        self, sport_class: str, started_at_utc: str | None, distance_m: float | None
+    ) -> int:
+        with self.connection() as db:
+            cursor = db.execute(
+                """INSERT INTO activities(sport_class, started_at_utc, distance_m, created_at)
+                VALUES (?, ?, ?, ?)""",
+                (sport_class, started_at_utc, distance_m, utc_now()),
+            )
+            return int(cursor.lastrowid)
+
+    def confirm_link(self, source_record_id: int, activity_id: int) -> None:
+        with self.connection() as db:
+            db.execute(
+                """INSERT INTO source_links(source_record_id, activity_id, confirmed_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(source_record_id) DO UPDATE SET
+                    activity_id=excluded.activity_id, confirmed_at=excluded.confirmed_at""",
+                (source_record_id, activity_id, utc_now()),
+            )
+
+    def sport_totals(self) -> dict[str, dict[str, float | int]]:
+        """Totals count only confirmed links once; unlinked records remain separate."""
+        with self.connection() as db:
+            rows = db.execute(
+                """SELECT a.sport_class,
+                    COUNT(*) AS count,
+                    COALESCE(SUM(a.distance_m), 0) AS distance_m
+                FROM activities AS a
+                GROUP BY a.sport_class
+                ORDER BY a.sport_class"""
+            ).fetchall()
+        return {
+            row["sport_class"]: {"count": row["count"], "distance_m": row["distance_m"]}
+            for row in rows
+        }
+
+    def set_state(self, key: str, value: dict) -> None:
+        with self.connection() as db:
+            db.execute(
+                """INSERT INTO state(key, value_json, updated_at) VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value_json=excluded.value_json,
+                    updated_at=excluded.updated_at""",
+                (key, json.dumps(value, sort_keys=True), utc_now()),
+            )
+
+    def get_state(self, key: str) -> dict | None:
+        with self.connection() as db:
+            row = db.execute("SELECT value_json FROM state WHERE key=?", (key,)).fetchone()
+            return json.loads(row["value_json"]) if row else None
