@@ -11,7 +11,7 @@ from bisect import bisect_right
 from collections import defaultdict
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from math import isfinite
 from pathlib import Path
 from typing import Any
@@ -223,14 +223,133 @@ def _timer_portions(
     yield state, (right - left).total_seconds()
 
 
+class _ObservedIntervals:
+    def __init__(self) -> None:
+        self.durations = dict.fromkeys(_SUMMARY_UNITS, 0.0)
+        self.weighted = dict.fromkeys(_SUMMARY_UNITS, 0.0)
+        self.observed = self.paused = self.unknown_timer = 0.0
+
+    def add(self, portions: Iterator[tuple[str, float]], values: dict[str, float]) -> None:
+        seconds = 0.0
+        for state, duration in portions:
+            if state == "active":
+                seconds += duration
+            elif state == "paused":
+                self.paused += duration
+            else:
+                self.unknown_timer += duration
+        if seconds:
+            self.observed += seconds
+            for field, value in values.items():
+                self.durations[field] += seconds
+                self.weighted[field] += value * seconds
+
+    def summary(self, assume_active: bool) -> dict[str, Any]:
+        return {
+            "observed_eligible_seconds": self.observed,
+            "paused_seconds_within_short_intervals": None if assume_active else self.paused,
+            "excluded_unknown_timer_seconds": self.unknown_timer,
+            "fields": {
+                field: {
+                    "unit": unit,
+                    "valid_seconds": self.durations[field],
+                    "weighted_mean": self.weighted[field] / self.durations[field]
+                    if self.durations[field]
+                    else None,
+                }
+                for field, unit in _SUMMARY_UNITS.items()
+            },
+        }
+
+
+def _lap_source_metrics(lap: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    metrics = {}
+    for field, unit, scale in (
+        ("total_distance", "m", 100),
+        ("total_elapsed_time", "s", 1000),
+        ("total_timer_time", "s", 1000),
+    ):
+        value = lap.get(field)
+        # The FIT lap profile uses uint32 with an all-ones invalid sentinel.
+        if not _valid(field, value) or not 0 <= value <= 0xFFFFFFFE / scale:
+            value = None
+        metrics[field] = {"value": value, "unit": unit}
+    return metrics
+
+
+def _lap_windows(
+    laps: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[tuple[datetime, datetime, int]]]:
+    summaries: list[dict[str, Any]] = []
+    windows: list[tuple[datetime, datetime, int]] = []
+    for ordinal, lap in enumerate(laps, start=1):
+        source = _lap_source_metrics(lap)
+        start = _utc_timestamp(lap.get("start_time"))
+        end = _utc_timestamp(lap.get("timestamp"))
+        # Only an absent timestamp field permits a fallback; a present invalid
+        # end is not repaired. Timer time is never used as wall elapsed time.
+        end_source = "timestamp" if "timestamp" in lap else "start_time_plus_total_elapsed_time"
+        reason = None
+        if start is None:
+            reason = "missing_or_invalid_lap_start_time"
+        elif "timestamp" in lap:
+            if end is None:
+                reason = "invalid_lap_end_timestamp"
+        else:
+            elapsed = source["total_elapsed_time"]["value"]
+            if elapsed is not None and elapsed > 0:
+                try:
+                    end = start + timedelta(seconds=elapsed)
+                except OverflowError:
+                    pass
+            if end is None:
+                reason = "missing_end_and_no_valid_lap_elapsed_time"
+        if start is not None and end is not None:
+            if end <= start:
+                reason = "lap_end_not_after_start"
+            else:
+                windows.append((start, end, ordinal - 1))
+        summaries.append(
+            {
+                "ordinal": ordinal,
+                "start_time": start,
+                "end_time": end,
+                "end_source": end_source if end is not None else None,
+                "source_metrics": source,
+                "pace": None,
+                "pace_unavailable_reason": "not_computed",
+                "observed_intervals": None,
+                "unavailable_reason": reason,
+            }
+        )
+
+    # Compare in time order without changing output order. If another window
+    # intersects the one reaching farthest right, neither is trustworthy.
+    windows.sort()
+    farthest = None
+    for start, end, index in windows:
+        if farthest is not None and start < farthest[0]:
+            for conflicting in (farthest[1], index):
+                summaries[conflicting]["unavailable_reason"] = "overlapping_lap_windows"
+        if farthest is None or end > farthest[0]:
+            farthest = (end, index)
+    return summaries, [w for w in windows if summaries[w[2]]["unavailable_reason"] is None]
+
+
 def _interval_summary(
-    records: list[dict[str, Any]], timestamps: list[datetime | None], events: list[dict[str, Any]]
-) -> tuple[dict[str, Any], dict[str, Any], list[str], str]:
+    records: list[dict[str, Any]],
+    timestamps: list[datetime | None],
+    events: list[dict[str, Any]],
+    laps: list[dict[str, Any]],
+) -> tuple[dict[str, Any], dict[str, Any], list[str], str, list[dict[str, Any]]]:
     timer_source, boundaries, states, limitations = _timer_boundaries(events)
     assume_active = timer_source == "unknown_no_timer_events_assumed_active"
-    durations = dict.fromkeys(_SUMMARY_UNITS, 0.0)
-    weighted = dict.fromkeys(_SUMMARY_UNITS, 0.0)
-    observed = paused = unknown_timer = gap_seconds = backwards = missing_seconds = 0.0
+    initial = "active" if assume_active else "unknown"
+    activity = _ObservedIntervals()
+    lap_summaries, windows = _lap_windows(laps)
+    lap_intervals = {index: _ObservedIntervals() for _, _, index in windows}
+    window_index = 0
+    gap_seconds = backwards = missing_seconds = 0.0
     gap_count = nonmonotonic_count = missing_pairs = unknown_missing_spans = 0
     recovery_count = 0
     recovery_seconds = 0.0
@@ -263,55 +382,56 @@ def _interval_summary(
             gap_count += 1
             gap_seconds += delta
             continue
-        seconds = 0.0
-        for state, duration in _timer_portions(
-            left, right, boundaries, states, "active" if assume_active else "unknown"
-        ):
-            if state == "active":
-                seconds += duration
-            elif state == "paused":
-                paused += duration
-            else:
-                unknown_timer += duration
-        if not seconds:
-            continue
-        observed += seconds
         sample = records[i]
+        values = {}
         for field in _SUMMARY_UNITS:
             source = field
             if field == "speed" and _valid("enhanced_speed", sample.get("enhanced_speed")):
                 source = "enhanced_speed"
             value = sample.get(source)
             if _valid(source, value):
-                durations[field] += seconds
-                weighted[field] += value * seconds
+                values[field] = value
+        activity.add(_timer_portions(left, right, boundaries, states, initial), values)
+
+        # Accepted pairs only move forward. Clip this original pair without
+        # replacing its left sample or reconsidering its gap/timer eligibility.
+        while window_index < len(windows):
+            start, end, index = windows[window_index]
+            if start >= right:
+                break
+            if end > left:
+                lap_intervals[index].add(
+                    _timer_portions(max(start, left), min(end, right), boundaries, states, initial),
+                    values,
+                )
+            if end > right:
+                break
+            window_index += 1
+    for index, intervals in lap_intervals.items():
+        lap_summaries[index]["observed_intervals"] = intervals.summary(assume_active)
+        if not intervals.observed:
+            lap_summaries[index]["unavailable_reason"] = (
+                "no_active_time_in_eligible_record_intervals"
+                if intervals.paused or intervals.unknown_timer
+                else "no_eligible_record_intervals_in_lap"
+            )
+        elif not any(intervals.durations.values()):
+            lap_summaries[index]["unavailable_reason"] = "no_valid_samples_in_active_intervals"
     if timestamps and timestamps[-1] is None:
         unknown_missing_spans += 1
     if gap_count or nonmonotonic_count or recovery_count:
         limitations.insert(0, "timestamp_gaps_or_nonmonotonic")
     if missing_pairs or unknown_missing_spans:
         limitations.append("missing_or_invalid_record_timestamps")
-    if unknown_timer:
+    if activity.unknown_timer:
         limitations.append("unknown_fit_timer_state_excluded")
     return (
         {
-            "observed_eligible_seconds": observed,
-            "paused_seconds_within_short_intervals": None if assume_active else paused,
-            "excluded_unknown_timer_seconds": unknown_timer,
+            **activity.summary(assume_active),
             "excluded_gap_seconds": gap_seconds,
             "excluded_clock_reversal_seconds": backwards,
             "excluded_clock_recovery_pair_seconds": recovery_seconds,
             "excluded_bounded_missing_timestamp_seconds": missing_seconds,
-            "fields": {
-                field: {
-                    "unit": unit,
-                    "valid_seconds": durations[field],
-                    "weighted_mean": weighted[field] / durations[field]
-                    if durations[field]
-                    else None,
-                }
-                for field, unit in _SUMMARY_UNITS.items()
-            },
         },
         {
             "gap_count": gap_count,
@@ -322,6 +442,7 @@ def _interval_summary(
         },
         limitations,
         timer_source,
+        lap_summaries,
     )
 
 
@@ -330,8 +451,14 @@ def review_records(
     laps: list[dict[str, Any]],
     activity_id: str,
     events: list[dict[str, Any]] | None = None,
+    *,
+    _native_laps: list[dict[str, Any]] | None = None,
 ) -> Review:
-    """Analyze decoded FIT records in input order, with optional FIT event messages."""
+    """Analyze decoded FIT records in input order, with optional FIT event messages.
+
+    Direct callers supply native lap values in ``laps``. The decoder passes a
+    separate native-only list so its flattened lap dictionaries stay unchanged.
+    """
     fields: dict[str, dict[str, int]] = defaultdict(
         lambda: {"valid": 0, "missing": 0, "invalid": 0}
     )
@@ -353,8 +480,8 @@ def review_records(
         ):
             if expected not in values:
                 fields[expected]["missing"] += 1
-    summary, interval_coverage, limitations, timer_source = _interval_summary(
-        records, timestamps, events or []
+    summary, interval_coverage, limitations, timer_source, lap_summaries = _interval_summary(
+        records, timestamps, events or [], laps if _native_laps is None else _native_laps
     )
     return Review(
         "fit",
@@ -365,6 +492,7 @@ def review_records(
             + interval_coverage["nonmonotonic_count"],
             "laps": laps,
             "observed_intervals": summary,
+            "lap_summaries": lap_summaries,
         },
         {
             "fields": dict(sorted(fields.items())),
@@ -388,6 +516,7 @@ def review_records(
 def review_fit(path: Path, activity_id: str) -> Review:
     records: list[dict[str, Any]] = []
     laps: list[dict[str, Any]] = []
+    native_laps: list[dict[str, Any]] = []
     events: list[dict[str, Any]] = []
     raw_dir = path.parent
     try:
@@ -398,6 +527,19 @@ def review_fit(path: Path, activity_id: str) -> Review:
                         continue
                     if frame.name == "lap":
                         laps.append({field.name: field.value for field in frame.fields})
+                        # Developer fields may reuse native names with different units.
+                        # The compressed header timestamp has no field definition.
+                        native_laps.append(
+                            {
+                                field.name: field.value
+                                for field in frame.fields
+                                if (field.field_def is not None and not field.field_def.is_dev)
+                                or (
+                                    field.field_def is None
+                                    and field.field is fitdecode.profile.FIELD_TYPE_TIMESTAMP
+                                )
+                            }
+                        )
                     elif frame.name in ("record", "event"):
                         # Keep native enhanced speed separate from the decoder's copy
                         # derived from legacy speed. Packed speed is a legacy fallback.
@@ -426,4 +568,4 @@ def review_fit(path: Path, activity_id: str) -> Review:
         raise
     except Exception as exc:
         raise FitImportError("FIT parser failed during review") from exc
-    return review_records(records, laps, activity_id, events)
+    return review_records(records, laps, activity_id, events, _native_laps=native_laps)

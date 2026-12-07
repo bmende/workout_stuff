@@ -39,8 +39,19 @@ paused duration is null, not zero. Pauses inside long record gaps are not estima
 Observed eligible seconds, known paused portions, excluded gaps, clock-reversal
 magnitudes, bounded missing-timestamp spans and unknown-timer seconds are reported
 separately. These are not whole-workout elapsed, moving or active time. Field means
-may have different valid durations. Original lap dictionaries remain unchanged;
-computed per-lap interval summaries are not yet implemented. Recorded FIT power
+may have different valid durations. Original lap dictionaries remain unchanged.
+Computed `metrics.lap_summaries` use native FIT fields only: same-named developer
+fields cannot redefine their units or boundary calculations. Laps retain message
+order and a stable one-based ordinal. A valid native start/end defines a half-open
+window; only an absent native end permits fallback to start plus valid positive
+native elapsed time. Timer time is never a wall-clock boundary substitute. Invalid
+or overlapping windows are unavailable, including every participant in an overlap.
+Intervals are clipped only after the whole-record gap, timestamp and clock-recovery
+checks; a boundary does not change the held sample or timer rules. Per-lap means
+include valid duration and nullable values; source distance/elapsed/timer totals
+retain explicit SI units. Pace is explicitly not computed in this slice. Raw JSON
+laps may still contain developer fields for compatibility; computed summaries do
+not interpret those fields as native measurements. Recorded FIT power
 has unknown measurement method unless separately established; its presence alone
 does not prove a power meter. Cadence retains decoder units without inferring
 steps from revolutions.
