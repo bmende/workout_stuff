@@ -123,8 +123,12 @@ and absent HR, gaps, lap units/timestamps, original bytes and reproducibility),
 keyed Strava stream normalization/metadata regressions, and bounded Retry-After
 client tests. A follow-up added persisted scheduler cooldowns and controlled-clock
 restart/invalid-delay tests. Full suite: 147 passed, two skipped; Ruff and privacy
-checks passed. These tests do not establish richer time-weighted/pause-aware FIT
-analytics. Remaining broader work includes those analytics and a runnable container
-persistence check. Container execution
+checks passed at that checkpoint. A subsequent reviewed FIT analysis slice adds
+observed-interval time-weighted summaries, explicit timer pause handling, conservative
+clock-recovery exclusions and native/compressed speed precedence. Full offline
+suite: 184 passed, two skipped; Ruff, changed-file formatting and privacy checks
+passed. See metrics.md for interval assumptions and limitations. Computed per-lap
+summaries, readable selected-activity reviews and safe operational workflows remain
+follow-ups, along with a runnable container persistence check. Container execution
 remains unverified where the daemon is unavailable. Scheduled acquisition has
 offline coverage only and remains disabled.
