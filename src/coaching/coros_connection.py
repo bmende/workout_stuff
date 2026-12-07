@@ -563,7 +563,7 @@ class McpSdkProtocol:
                                     response = await session.call_tool(
                                         operation.tool_name, operation.arguments
                                     )
-                                    result = response.model_dump(by_alias=True)
+                                    result = response.model_dump(by_alias=True, mode="json")
                                 version = getattr(initialized.serverInfo, "version", None)
                                 if operation is None:
                                     return tools, version

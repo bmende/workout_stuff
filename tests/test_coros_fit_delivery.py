@@ -10,6 +10,26 @@ from coaching.coros_fit import _delivery, fetch_selected_fit
 from coaching.storage import Store
 
 
+def test_sdk_embedded_resource_envelope_is_json_serializable():
+    from mcp.types import BlobResourceContents, CallToolResult, EmbeddedResource
+    from pydantic import AnyUrl
+
+    result = CallToolResult(
+        content=[
+            EmbeddedResource(
+                type="resource",
+                resource=BlobResourceContents(
+                    uri=AnyUrl("https://mcp.coros.com/synthetic.fit"),
+                    mimeType="application/octet-stream",
+                    blob="AA==",
+                ),
+            )
+        ]
+    )
+    encoded = json.dumps(result.model_dump(by_alias=True, mode="json"))
+    assert _delivery(json.loads(encoded)) == ("blob", "AA==")
+
+
 def test_unknown_or_ambiguous_delivery_rejected():
     with pytest.raises(CorosCommandError):
         _delivery({"content": [{"type": "text", "text": "https://unverified.example/file"}]})
