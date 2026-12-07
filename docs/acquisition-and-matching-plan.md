@@ -1,0 +1,257 @@
+# Complete acquisition and reviewable activity matching
+
+Status: revised after two plan reviews; pending final review and implementation approval.
+This is a design document, not a claim that these features exist.
+
+## Goal and boundaries
+
+Provider sync acquires activity metadata and available detailed data, preserving
+originals and provenance locally. Cross-provider candidates use both metadata and
+stored time-series evidence. Only explicit user confirmation creates associations.
+
+This plan supersedes older acceptance obligations for this slice only. Containers,
+BeanLab deployment, backup/restore, coaching dashboards/plans, automatic linking,
+GPS-route similarity, canonical merges and exhaustive backfill remain out of scope.
+No provider writes, scheduler enablement or deployment. Existing raw query commands
+retain their documented output contracts, but existing durable writers must adopt
+the new invariants.
+
+## 1. Stable identity, acquisitions and matching versions
+
+Separate stable provider activity identity from append-only component acquisitions
+and normalized matching-input versions. Preserve raw envelope/content hashes,
+acquisition metadata and parser/normalization versions. Summary refresh must not
+erase detail. Identical acquisitions and irrelevant title, GPS or power changes
+must not reopen rejections when those fields are not matching evidence.
+
+Assessments name exact input fingerprints and rule versions. Association/primary
+changes can stale an apply without pretending workout evidence changed. Legacy
+source rows migrate as legacy evidence, not proof of detailed acquisition.
+
+Explicit source/acquisition/file relations support multiple activities sharing a
+file hash. Preserve COROS label/sport observations; quarantine identity conflicts.
+Migrate legacy associations only after identity, metadata and exact bytes verify.
+Keep unresolved state/files visible without guessing from time, title or uniqueness.
+Stage and validate bytes before committing acquisition, relation and completion;
+reconcile orphan promoted bytes after interrupted commits without inventing links.
+
+## 2. One durable acquisition service
+
+Replace rolling-window-only work selection with durable discovery and component
+jobs shared by manual commands and scheduled callbacks.
+
+### Components and refresh
+
+Validated Strava discovery atomically stores summary evidence and queues separate
+activity-detail and stream jobs. All three components are explicit requirements
+where supported; streams are not a substitute for the activity-detail endpoint.
+Track each independently, retaining raw responses and immutable prior versions.
+Ordinary rediscovery does not refetch complete components.
+
+Request supported analysis streams: time, distance, latlng, altitude, heartrate,
+velocity_smooth, cadence, watts and moving. Validate the supported request shape
+and key cap rather than silently omitting fields to fit existing limits.
+
+COROS acquisition includes supported history evidence and guarded FIT retrieval.
+Supported activity-detail responses are conditional supplements, not an invented
+schema requirement. Verified FIT-derived metadata can supply matching fields with
+explicit provenance. Identity-only records cannot be time-matched until sufficient
+evidence arrives. Unsupported schemas/delivery are blocked, transient failures
+retryable, validated absence unavailable, and exhausted attempts distinct from both.
+URL delivery remains explicitly approved and fail-closed, never automatic fallback.
+
+Provide explicit bounded refresh of completed components, not merely resetting
+failed attempts. Failed refresh retains last-good content and visible refresh state.
+If start/elapsed/identity anchors change, old streams are not promoted as coherent
+with new metadata without revalidation. Promote a coherent current evidence set;
+stale applies only when their inputs or reviewed canonical proposal actually change.
+
+### Discovery and backlog
+
+Consolidate competing Strava sync paths into one contract; compatibility wrappers
+must delegate. Persist fixed requested windows and continuation, deduplicate stable
+IDs and handle equal timestamps without skipping records. Commit summary and jobs
+before advancing progress. Full capped windows are partial, not complete.
+
+Do not assume provider offset pagination is a stable snapshot. Use supported paging
+or validated subdivision/overlap; report partial/blocked if equal-start saturation
+or provider behavior prevents demonstrated progress. No exhaustive late-edit promise.
+
+Use only verified COROS history shapes/parameters. Without established paging or
+exhaustion semantics report possibly truncated/blocked, never invent a cursor.
+Narrower reconciliation windows do not by themselves prove completeness.
+
+Jobs survive aging out of discovery windows. Drain due work when discovery is empty
+or fails unless provider-wide authentication/cooldown blocks requests. Reserve a
+documented portion of each invocation's budget for due-detail work, and provide a
+deliberately invoked drain-only mode. Use oldest-due order and stable tie-breaks.
+Repeated successful capped discovery must not starve aged jobs.
+
+Persist attempts, due time, interruption, blocked/exhausted reasons and progress.
+Explicit reconciliation resets appropriate budgets; regular sync does not. Preserve
+successful components across independent failures. Report discovery coverage,
+component completion and outstanding work separately: successful invocation does
+not mean all data or the requested window is complete.
+
+### Existing mutation paths
+
+Manual COROS FIT fetch and all existing durable discovery/FIT paths delegate to the
+same verified acquisition writer, shared cooldown and lock, or are explicitly
+retired. Remove state-only completion, including `mark_fit_downloaded` semantics
+that can declare success without a verified digest/relation. Never short-circuit
+on quarantined legacy downloaded markers. Manual and queued acquisition must be
+idempotent and equivalent in provenance and completion behavior.
+
+## 3. Budgets and provider cooldowns
+
+Define documented per-invocation actual-request, monotonic-time, byte, sample,
+FIT-record and local candidate-processing caps, including retries/auth refresh.
+Persist provider cooldowns for manual and scheduled calls. Save a successful final
+quota-consuming response before preventing further requests. Bound writer-lock
+holding and avoid multiplied retries. Oversize/budget exhaustion defers work with
+a visible reason, never silent truncation followed by completion. Scheduler adapters
+remain thin and disabled; no external scheduler is installed.
+
+## 4. Normalized evidence and matching
+
+Strava streams require coherent acquisition batches; split batches need independently
+validated time anchors, not equal lengths alone. Preserve UTC source start plus
+nonzero elapsed offsets; validate units, metadata/resolution/original size when
+provided, moving booleans, cadence sport meaning, invalid samples and distance resets.
+FIT inputs preserve native-field provenance, absolute timestamps, timer events and
+session boundaries. Do not combine multiple sessions without a verified relationship.
+
+Candidate search includes unlinked/unlinked and unlinked/already-canonical sources.
+Outdoor and virtual rides are incompatible by default; unknown subtype is explicit
+uncertainty, not silently compatible certainty. Same-canonical assessments may be
+shown as already resolved; apply replay is idempotent. Different existing canonical
+groups cannot be merged through confirmation. Hard eligibility conflicts cannot be
+overridden by a favorable confidence score.
+
+Compare compatible sport, absolute start/end, elapsed versus timer durations,
+coverage/pauses/gaps, aligned distance progression and sufficiently covered HR.
+No power identity evidence; GPS stored but route similarity deferred. Specify bounded
+alignment tolerances, coverage denominators and maximum gaps. Do not freely shift
+workouts, zero-rebase elapsed offsets or interpolate across gaps to create agreement.
+
+Assessments retain exact source/input/rules versions, numeric residuals, supporting
+evidence, hard contradictions, missing-data uncertainty, coverage and permitted
+adjustments. Show high/medium/low heuristic bands, not calibrated probabilities.
+Missing evidence is not contradiction; strong contradictions cannot be averaged away.
+Multiple plausible candidates are ambiguous. If caps leave competitors unevaluated,
+report ambiguity not fully assessed, not a unique high-confidence match. Sparse
+summary-only suggestions are provisional and may be knowingly confirmed through
+explicit review if no hard eligibility conflict exists.
+
+## 5. Review and guarded application
+
+Commands: `matches list`, `matches show ID`, `matches confirm ID`, `matches reject ID`.
+Confirmation previews exact proposed canonical values, primary, source associations
+and conflicts. Explicit apply is bound to the previewed assessment/proposal.
+
+Replace/remove reassignment-capable `Store.confirm_link`; do not wrap it while leaving
+a bypass. Confirmation, rejection, unlink and canonical changes use guarded shared-lock
+transactions. Atomically compare evidence, current associations and canonical proposal;
+create/attach in the same transaction. Same-target replay is idempotent; reassignment
+and joining two canonicals are rejected. Persist decision history.
+
+Rejection survives identical/irrelevant refreshes. Meaningful evidence change can
+reopen a clearly labeled reassessment. Rules-only reassessment keeps the prior
+rejection visible and does not silently reactivate a rejected suggestion. Sync
+updates assessments but never confirms them. Acquisition, assessment and application
+remain separate so a future explicitly approved automatic policy can reuse safeguards;
+no automatic confirmation behavior exists in this version.
+
+## 6. Canonical lifecycle and totals
+
+Propose primary using documented availability/quality rules and deterministic ties;
+allow explicit override. Record per-field provenance and keep unknowns unknown.
+Attaching sources freezes existing primary/values. Changes require separate preview
+and explicit apply, not an attachment side effect.
+
+Unlink is preview-first and explicit. Non-primary removal preserves canonical values.
+Primary removal requires a replacement and preview of resulting values, or deactivation
+when no sources remain. Last-source removal from a match-created canonical makes it
+inactive, excluded from totals, without deleting evidence/history. Legitimate standalone
+canonicals retain their existing counting status. Never delete provider records/files
+as a linking side effect.
+
+Count active canonical activities once, with separate run/outdoor/virtual/e-bike/unknown
+classes. Report unknown-distance counts, not implied measured zero. Unlinked/unresolved
+records remain visible separately; totals describe reconciled, not exhaustive history.
+
+## 7. Safe output
+
+New sync/status/match/evidence/decision/error paths allowlist local IDs, safe aggregates,
+residuals, confidence, limitations and versions. Never default to provider prose,
+names/descriptions, raw samples/routes, credentials, URLs or private paths. Escape
+terminal controls. Preserve intentionally raw query interfaces separately.
+
+## Acceptance criteria and executable test mapping
+
+- L1 Identity/version migration: `test_acquisition_migrates_legacy_evidence`,
+  `test_acquisition_migrates_shared_fit_without_inference`.
+- L2 Files/crash recovery: `test_source_file_relation_rejects_missing_or_tampered_fit`,
+  `test_acquisition_recovers_orphan_bytes`,
+  `test_manual_and_queued_fit_share_verified_completion` (stale marker, repeated bytes).
+- L3 Discovery: `test_sync_resumes_truncated_window`,
+  `test_discovery_equal_timestamps_do_not_skip_records`,
+  `test_unprovable_discovery_progress_remains_partial`.
+- L4 Backlog/fairness: `test_queue_drains_aged_out_jobs_after_restart`,
+  `test_discovery_failure_does_not_discard_due_work`,
+  `test_capped_discovery_does_not_starve_due_details`.
+- L5 Components/refresh/budgets: `test_strava_sync_persists_summary_detail_and_nine_streams`,
+  `test_component_failures_and_unchanged_rerun_are_independent`,
+  `test_refresh_preserves_last_good_versions_and_invalidates_changed_anchor`,
+  `test_last_quota_response_is_saved_then_cooldown_blocks_resume`,
+  `test_acquisition_distinguishes_blocked_unavailable_and_exhausted`,
+  `test_batch_budget_defers_without_false_completion`.
+- L6 Alignment: `test_alignment_excludes_pauses_and_mismatched_series`,
+  `test_matching_preserves_nonzero_time_offset`,
+  `test_distance_reset_and_multiple_fit_sessions_are_not_silently_combined`.
+- L7 Evidence/eligibility: `test_detailed_evidence_distinguishes_similar_summaries`,
+  `test_missing_evidence_is_not_contradiction`,
+  `test_multiple_strong_candidates_remain_ambiguous`,
+  `test_candidate_cap_reports_unassessed_competitors`,
+  `test_outdoor_virtual_and_unknown_subtypes_have_explicit_eligibility`.
+- L8 Decisions: `test_identical_or_irrelevant_refresh_keeps_rejection`,
+  `test_meaningful_evidence_change_reassesses_rejection`,
+  `test_rules_only_reassessment_preserves_visible_rejection`.
+- L9 Guarded apply: `test_confirm_apply_rejects_stale_preview`,
+  `test_two_writers_cannot_reassign_source`,
+  `test_confirm_failure_rolls_back_canonical_creation`,
+  `test_cli_preview_does_not_mutate_and_apply_cannot_join_canonicals`,
+  `test_linked_to_unlinked_attachment_preserves_primary_and_values`.
+- L10 Lifecycle: `test_last_unlink_preserves_history_not_totals`,
+  `test_primary_unlink_requires_explicit_replacement`,
+  `test_linked_sources_count_once_with_unknown_distance_reported`,
+  `test_standalone_canonical_keeps_counting_status`.
+- L11 Output: `test_match_cli_redacts_private_output`,
+  `test_match_cli_escapes_terminal_controls`,
+  `test_sync_status_errors_redact_malformed_sensitive_provider_data`,
+  existing explicitly raw query compatibility tests.
+
+Use focused evidence tests, temporary legacy/current databases, controlled clocks,
+injected provider transports, real synthetic FITs and competing writer processes.
+CLI scenarios cover preview/apply and stdout/stderr privacy; component integration
+must exercise actual sync entry points and transport, not only mocked job wrappers.
+
+## Delivery and verification
+
+1. Stable storage/versioning and conservative migration.
+2. Resumable discovery and detailed acquisition, including explicit refresh.
+3. Normalized evidence and explainable assessment.
+4. Review decisions, canonical lifecycle and totals.
+
+Each phase has tests and a reviewable commit. Run full offline non-container suite,
+Ruff, whitespace and actual staged privacy checks. Independent implementation review
+must precede completion; fix or explicitly rebut findings and repeat after critical/high
+findings. Update README, metrics and acquisition docs. Container/backup/live acceptance
+from the old milestone is not a prerequisite for this slice.
+
+Live validation is supplemental, bounded and read-only; authorization currently ends
+2026-12-10 at 04:00 UTC. Request renewal before expiry or work likely to overrun it.
+No private identifiers or samples belong in committed tests or documentation.
+
+Before implementation, resolve final plan-review findings and obtain approval of
+any substantive scope/product changes. No implementation is authorized by this file.
