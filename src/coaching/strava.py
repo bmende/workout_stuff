@@ -18,6 +18,10 @@ class StravaError(RuntimeError):
     pass
 
 
+class StravaRateLimitError(StravaError):
+    pass
+
+
 class Http(Protocol):
     def request(self, method: str, url: str, **kwargs: Any) -> httpx.Response: ...
 
@@ -65,34 +69,66 @@ class StravaClient:
             if response.status_code not in (429, 500, 502, 503, 504):
                 if response.status_code >= 400:
                     raise StravaError(f"Strava API returned {response.status_code}")
+                self._raise_if_quota_exhausted(response)
                 return response.json()
             if attempt == 2:
                 raise StravaError(f"Strava API retry exhausted ({response.status_code})")
             time.sleep(min(2**attempt, 2))
         raise AssertionError
 
+    @staticmethod
+    def _raise_if_quota_exhausted(response: httpx.Response) -> None:
+        """Fail before another request when Strava reports an exhausted quota."""
+        usage = response.headers.get("X-RateLimit-Usage")
+        limit = response.headers.get("X-RateLimit-Limit")
+        if not usage or not limit:
+            return
+        try:
+            used_short, used_daily = (int(value.strip()) for value in usage.split(",", 1))
+            limit_short, limit_daily = (int(value.strip()) for value in limit.split(",", 1))
+        except ValueError:
+            return
+        if used_short >= limit_short or used_daily >= limit_daily:
+            raise StravaRateLimitError("Strava rate quota is exhausted")
+
     def list_activities(
-        self, *, after: int | None = None, before: int | None = None, per_page: int = 100
+        self,
+        *,
+        after: int | None = None,
+        before: int | None = None,
+        per_page: int = 100,
+        max_pages: int = 5,
     ) -> list[dict]:
+        """Return a deliberately finite activity listing.
+
+        Callers needing a wider history must make explicit, bounded date-window
+        requests. This prevents an accidental full-history crawl from consuming
+        the provider's shared rate quota.
+        """
+        if not 1 <= max_pages <= 5:
+            raise ValueError("max_pages must be between 1 and 5")
         params = {"per_page": min(max(per_page, 1), 200), "page": 1}
         if after is not None:
             params["after"] = after
         if before is not None:
             params["before"] = before
         output = []
-        while True:
+        for _ in range(max_pages):
             page = self._get("/athlete/activities", params)
+            if not isinstance(page, list):
+                raise StravaError("Strava activities response is not a list")
             output.extend(page)
             if len(page) < params["per_page"]:
-                return output
+                break
             params["page"] += 1
+        return output
 
     def activity(self, activity_id: str) -> dict:
         return self._get(f"/activities/{activity_id}")
 
     def streams(self, activity_id: str, keys: list[str]) -> list[dict]:
         return self._get(
-            f"/activities/{activity_id}/streams", {"keys": ",".join(keys), "key_by_type": "false"}
+            f"/activities/{activity_id}/streams", {"keys": ",".join(keys), "key_by_type": "true"}
         )
 
     def incremental_sync(self, store, *, after: int | None = None) -> int:

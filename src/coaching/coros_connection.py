@@ -41,6 +41,31 @@ class CorosConnectionError(RuntimeError):
     """A non-sensitive error suitable for terminal output."""
 
 
+APPROVED_OPERATION_TOOLS = frozenset(
+    {
+        "querySportRecords",
+        "getActivityDetail",
+        "queryActivityLapData",
+        "downloadActivityFitFiles",
+        "queryActivityFitFileDownloadUrls",
+    }
+)
+
+
+@dataclass(frozen=True)
+class McpOperation:
+    """An application-selected, read-only MCP invocation descriptor."""
+
+    tool_name: str
+    arguments: dict[str, Any]
+
+    def __post_init__(self) -> None:
+        if self.tool_name not in APPROVED_OPERATION_TOOLS:
+            raise CorosConnectionError("COROS operation is not approved")
+        if not isinstance(self.arguments, dict):
+            raise CorosConnectionError("COROS operation arguments are invalid")
+
+
 @dataclass(frozen=True)
 class OAuthMetadata:
     resource: str
@@ -394,9 +419,12 @@ class McpSdkProtocol:
         http_client: Any | None = None,
         redirect_handler: Any | None = None,
         callback_handler: Any | None = None,
-    ) -> tuple[list[dict[str, Any]], str | None]:
-        """Initialize the read-only MCP session using SDK-managed OAuth.
+        operation: McpOperation | None = None,
+    ) -> tuple[list[dict[str, Any]], str | None] | tuple[list[dict[str, Any]], str | None, Any]:
+        """Initialize an MCP session and optionally perform one approved read operation.
 
+        Tool schemas are always refreshed before a call; callers must supply an
+        application-selected ``McpOperation`` rather than an arbitrary tool name.
         The optional handlers and client let protocol tests exercise the SDK OAuth flow
         without a browser or network; the CLI always uses the loopback callback.
         """
@@ -514,7 +542,32 @@ class McpSdkProtocol:
                             tools.extend(item.model_dump(by_alias=True) for item in page.tools)
                             cursor = page.nextCursor
                             if not cursor:
-                                return tools, getattr(initialized.serverInfo, "version", None)
+                                result = None
+                                if operation is not None:
+                                    available = {
+                                        item.get("name")
+                                        for item in tools
+                                        if isinstance(item, dict)
+                                        and isinstance(item.get("name"), str)
+                                    }
+                                    if operation.tool_name not in available:
+                                        raise CorosConnectionError(
+                                            "COROS did not advertise the approved operation"
+                                        )
+                                    from jsonschema import validate
+
+                                    live_tool = next(
+                                        t for t in tools if t.get("name") == operation.tool_name
+                                    )
+                                    validate(operation.arguments, live_tool["inputSchema"])
+                                    response = await session.call_tool(
+                                        operation.tool_name, operation.arguments
+                                    )
+                                    result = response.model_dump(by_alias=True)
+                                version = getattr(initialized.serverInfo, "version", None)
+                                if operation is None:
+                                    return tools, version
+                                return tools, version, result
                         raise CorosConnectionError("COROS returned too many tool pages")
         finally:
             if callback:
@@ -548,6 +601,59 @@ async def _discover_async(
         raise CorosConnectionError("COROS returned an invalid tool inventory")
     _save_schemas(store, data_dir, tools, server_version)
     return {"provider": "coros", "endpoint": endpoint, "tools": _safe_inventory(tools)}
+
+
+async def _invoke_operation_async(
+    data_dir: Path, operation: McpOperation, *, endpoint: str, timeout_seconds: float
+) -> Any:
+    endpoint = _validate_endpoint(endpoint)
+    sdk = McpSdkProtocol(timeout_seconds=timeout_seconds)
+    metadata = await sdk.discover(endpoint)
+    if endpoint == DEFAULT_ENDPOINT and metadata.resource != endpoint:
+        endpoint = _validate_endpoint(metadata.resource)
+        metadata = await sdk.discover(endpoint)
+    metadata = _validate_metadata(endpoint, metadata)
+    store = PrivateConnectionStore(data_dir, metadata, sdk)
+    _tools, _version, result = await sdk.run(
+        endpoint, metadata, store, interactive=False, print_url=False, operation=operation
+    )
+    return result
+
+
+def invoke_coros_operation(
+    data_dir: Path,
+    operation: McpOperation,
+    *,
+    endpoint: str = DEFAULT_ENDPOINT,
+    timeout_seconds: float = _TIMEOUT_SECONDS,
+) -> Any:
+    """Synchronously invoke one application-approved MCP operation with stored OAuth.
+
+    This function never starts interactive authorization and cannot execute a tool
+    outside :class:`McpOperation`'s fixed read-only allowlist.
+    """
+    logging.getLogger("mcp").setLevel(logging.CRITICAL)
+    try:
+        return asyncio.run(
+            asyncio.wait_for(
+                _invoke_operation_async(
+                    data_dir, operation, endpoint=endpoint, timeout_seconds=timeout_seconds
+                ),
+                timeout_seconds,
+            )
+        )
+    except CorosConnectionError:
+        raise
+    except TimeoutError:
+        raise CorosConnectionError("COROS connection timed out") from None
+    except RuntimeError as exc:
+        if "asyncio.run()" in str(exc):
+            raise CorosConnectionError(
+                "COROS operation cannot run inside an active event loop"
+            ) from None
+        raise CorosConnectionError("COROS operation could not be completed") from None
+    except Exception:
+        raise CorosConnectionError("COROS operation could not be completed") from None
 
 
 def discover_coros(

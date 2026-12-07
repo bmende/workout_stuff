@@ -1,0 +1,165 @@
+from contextlib import contextmanager
+
+import httpx
+import pytest
+
+from coaching.oauth import TokenStore
+from coaching.storage import Store
+from coaching.strava import StravaClient, StravaRateLimitError
+from coaching.strava_commands import (
+    StravaCommandError,
+    get_strava_activity,
+    get_strava_streams,
+    list_strava_activities,
+    sync_strava,
+)
+
+
+class FakeClient:
+    def __init__(self, activities=None):
+        self.calls = []
+        self.activities = activities or [
+            {
+                "id": 42,
+                "sport_type": "Run",
+                "start_date": "2025-01-01T10:00:00Z",
+                "distance": 5000.0,
+            }
+        ]
+
+    def list_activities(self, **kwargs):
+        self.calls.append(("list", kwargs))
+        return self.activities
+
+    def activity(self, activity_id):
+        self.calls.append(("activity", activity_id))
+        return {"id": int(activity_id), "distance": 5000.0}
+
+    def streams(self, activity_id, keys):
+        self.calls.append(("streams", activity_id, keys))
+        return [{"type": "time", "data": [0, 1]}, {"type": "watts", "data": [100, 120]}]
+
+
+@contextmanager
+def recording_lock(calls):
+    calls.append("entered")
+    try:
+        yield
+    finally:
+        calls.append("exited")
+
+
+def lock_for(calls):
+    return lambda: recording_lock(calls)
+
+
+def test_list_is_finite_json_ready_locked_and_does_not_persist():
+    client, calls = FakeClient(), []
+    result = list_strava_activities(
+        client,
+        after=1_735_689_600,
+        before=1_735_862_400,
+        per_page=2,
+        max_pages=2,
+        lock=lock_for(calls),
+    )
+    assert calls == ["entered", "exited"]
+    assert result["activities"] == client.activities
+    assert result["provenance"]["persisted"] is False
+    assert result["provenance"]["truncated"] is False
+    assert client.calls == [
+        (
+            "list",
+            {"after": 1_735_689_600, "before": 1_735_862_400, "per_page": 2, "max_pages": 2},
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"after": 1, "before": 1}, "after must be earlier"),
+        ({"after": 0, "before": 31 * 24 * 60 * 60 + 1}, "date window"),
+        ({"after": 1, "before": 2, "per_page": 51}, "per_page"),
+        ({"after": 1, "before": 2, "max_pages": 6}, "max_pages"),
+    ],
+)
+def test_list_rejects_unbounded_or_invalid_requests(kwargs, message):
+    with pytest.raises(StravaCommandError, match=message):
+        list_strava_activities(FakeClient(), lock=lambda: recording_lock([]), **kwargs)
+
+
+def test_every_query_requires_lock_and_describes_absent_fields_and_units():
+    client, calls = FakeClient(), []
+    with pytest.raises(StravaCommandError, match="shared writer lock"):
+        get_strava_activity(client, "42")
+    detail = get_strava_activity(client, "42", lock=lock_for(calls))
+    streams = get_strava_streams(client, 42, ("time", "watts", "heartrate"), lock=lock_for(calls))
+    assert calls == ["entered", "exited", "entered", "exited"]
+    assert detail["provenance"]["persisted"] is False
+    assert detail["provenance"]["absent_fields"] == ["description", "gear", "map"]
+    assert streams["provenance"]["absent_fields"] == ["heartrate"]
+    assert streams["provenance"]["units"] == {"time": "s", "watts": "W", "heartrate": "bpm"}
+
+
+def test_truncated_sync_persists_but_does_not_advance_checkpoint(tmp_path):
+    activities = [
+        {"id": 42, "sport_type": "Run", "start_date": "2025-01-01T10:00:00Z", "distance": 5000.0},
+        {"id": 41, "sport_type": "Run", "start_date": "2024-12-31T10:00:00Z", "distance": 3000.0},
+    ]
+    client, calls = FakeClient(activities), []
+    store = Store(tmp_path / "coaching.sqlite3")
+    store.migrate()
+    store.set_state("strava_sync", {"after": 123})
+    result = sync_strava(
+        client,
+        store,
+        after=1_735_689_600,
+        before=1_735_862_400,
+        per_page=2,
+        max_pages=1,
+        lock=lock_for(calls),
+    )
+    assert calls == ["entered", "exited"]
+    assert result["persisted"] == 2
+    assert result["provenance"]["truncated"] is True
+    assert result["checkpoint_advanced"] is False
+    assert store.get_state("strava_sync") == {"after": 123}
+    with store.connection() as db:
+        assert db.execute("SELECT COUNT(*) FROM source_records").fetchone()[0] == 2
+
+
+def test_complete_sync_advances_checkpoint(tmp_path):
+    client, calls = FakeClient(), []
+    store = Store(tmp_path / "coaching.sqlite3")
+    store.migrate()
+    result = sync_strava(
+        client,
+        store,
+        after=1_735_689_600,
+        before=1_735_862_400,
+        lock=lock_for(calls),
+    )
+    assert result["checkpoint_advanced"] is True
+    assert store.get_state("strava_sync") == {"after": 1_735_725_300}
+
+
+def test_rate_header_exhaustion_stops_bounded_follow_up_requests(tmp_path):
+    class QuotaHttp:
+        def __init__(self):
+            self.calls = 0
+
+        def request(self, method, url, **kwargs):
+            self.calls += 1
+            return httpx.Response(
+                200,
+                json=[{"id": 1}],
+                headers={"X-RateLimit-Usage": "100,1", "X-RateLimit-Limit": "100,1000"},
+            )
+
+    tokens = TokenStore(tmp_path / "tokens.json")
+    tokens.save("strava", {"access_token": "access", "expires_at": 9_999_999_999})
+    http = QuotaHttp()
+    with pytest.raises(StravaRateLimitError, match="quota is exhausted"):
+        StravaClient("id", "secret", tokens, http).list_activities(per_page=1, max_pages=2)
+    assert http.calls == 1

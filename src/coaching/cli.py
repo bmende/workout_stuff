@@ -51,6 +51,17 @@ def parser() -> argparse.ArgumentParser:
         action="store_true",
         help="review and optionally replace Strava application credentials before authorization",
     )
+    for name in ("strava-activities", "strava-sync"):
+        command = sub.add_parser(name, help="bounded Strava summary query or explicit sync")
+        command.add_argument("--start", required=True, help="inclusive UTC date YYYY-MM-DD")
+        command.add_argument("--end", required=True, help="inclusive UTC date YYYY-MM-DD")
+        command.add_argument("--limit", type=int, default=20)
+        command.add_argument("--pages", type=int, default=1)
+    detail = sub.add_parser("strava-activity", help="query one Strava activity")
+    detail.add_argument("activity_id")
+    streams = sub.add_parser("strava-streams", help="query selected Strava activity streams")
+    streams.add_argument("activity_id")
+    streams.add_argument("--keys", default="time,distance,altitude,heartrate,watts")
     sub.add_parser("coros-connect", help="show documented COROS MCP connection guidance")
     coros_authorize = sub.add_parser(
         "coros-authorize", help="authorize COROS interactively and discover MCP tools"
@@ -58,6 +69,16 @@ def parser() -> argparse.ArgumentParser:
     coros_authorize.add_argument(
         "--print-url", action="store_true", help="print consent URL instead of opening a browser"
     )
+    coros_history = sub.add_parser("coros-activities", help="bounded COROS history query")
+    coros_history.add_argument("--start", required=True, help="inclusive date YYYY-MM-DD")
+    coros_history.add_argument("--end", required=True, help="inclusive date YYYY-MM-DD")
+    coros_history.add_argument("--limit", type=int, default=20)
+    coros_history.add_argument("--sport", type=int, action="append")
+    coros_select = sub.add_parser("coros-select", help="select an exact known COROS activity pair")
+    coros_select.add_argument("label_id")
+    coros_select.add_argument("sport_type", type=int)
+    sub.add_parser("coros-detail", help="fetch selected COROS activity details privately")
+    sub.add_parser("coros-laps", help="fetch selected COROS lap data privately")
     coros_tools = sub.add_parser(
         "coros-tools", help="discover COROS tool schemas using stored authorization only"
     )
@@ -163,6 +184,83 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Strava authorization failed: {exc}", file=sys.stderr)
             return 1
         print(json.dumps({"provider": result.provider, "granted_scopes": result.granted_scopes}))
+        return 0
+    if args.command in {"strava-activities", "strava-activity", "strava-streams", "strava-sync"}:
+        from contextlib import nullcontext
+        from datetime import UTC, datetime, timedelta
+
+        from .strava import StravaClient, StravaError
+        from .strava_commands import (
+            StravaCommandError,
+            get_strava_activity,
+            get_strava_streams,
+            list_strava_activities,
+            sync_strava,
+        )
+
+        if not settings.strava_client_id or not settings.strava_client_secret:
+            print("Strava credentials missing; run strava-authorize --configure", file=sys.stderr)
+            return 2
+        try:
+            with exclusive_lock(settings.data_dir / ".writer.lock"):
+                client = StravaClient(
+                    settings.strava_client_id,
+                    settings.strava_client_secret,
+                    TokenStore(settings.token_path),
+                )
+                if args.command in {"strava-activities", "strava-sync"}:
+                    start = datetime.strptime(args.start, "%Y-%m-%d").replace(tzinfo=UTC)
+                    end = datetime.strptime(args.end, "%Y-%m-%d").replace(tzinfo=UTC) + timedelta(
+                        days=1
+                    )
+                    kwargs = dict(
+                        after=start, before=end, per_page=args.limit, max_pages=args.pages
+                    )
+                    if args.command == "strava-sync":
+                        output = sync_strava(client, store, lock=nullcontext, **kwargs)
+                    else:
+                        output = list_strava_activities(client, lock=nullcontext, **kwargs)
+                elif args.command == "strava-activity":
+                    output = get_strava_activity(client, args.activity_id, lock=nullcontext)
+                else:
+                    output = get_strava_streams(
+                        client, args.activity_id, tuple(args.keys.split(",")), lock=nullcontext
+                    )
+        except (StravaCommandError, StravaError, ProcessLocked, ValueError) as exc:
+            print(f"Strava query failed: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps(output, sort_keys=True))
+        return 0
+    if args.command in {"coros-activities", "coros-select", "coros-detail", "coros-laps"}:
+        from datetime import date
+
+        from .coros_commands import CorosCommandError, CorosCommands
+        from .coros_connection import CorosConnectionError, invoke_coros_operation
+
+        commands = CorosCommands(
+            settings.data_dir,
+            store,
+            lambda operation: invoke_coros_operation(settings.data_dir, operation),
+        )
+        try:
+            if args.command == "coros-activities":
+                output = commands.history(
+                    date.fromisoformat(args.start),
+                    date.fromisoformat(args.end),
+                    limit=args.limit,
+                    sport_type_codes=args.sport,
+                )
+            elif args.command == "coros-select":
+                commands.select(args.label_id, args.sport_type)
+                output = {"selected": True}
+            elif args.command == "coros-detail":
+                output = commands.detail()
+            else:
+                output = commands.laps()
+        except (CorosCommandError, CorosConnectionError, ProcessLocked, ValueError) as exc:
+            print(f"COROS query failed: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps(output, sort_keys=True))
         return 0
     if args.command in {"coros-authorize", "coros-tools"}:
         from .coros_connection import CorosConnectionError, discover_coros

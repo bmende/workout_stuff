@@ -1,0 +1,330 @@
+"""Bounded, schema-checked COROS MCP history and activity-read operations.
+
+This module never selects arbitrary MCP tools, follows resource URIs, downloads
+returned URLs, or prints provider responses.  The caller owns any approved FIT
+URL retrieval; this adapter only preserves the provider response privately.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import secrets
+import threading
+import time
+from collections.abc import Callable
+from datetime import date
+from pathlib import Path
+from typing import Any
+
+from .coros_connection import APPROVED_OPERATION_TOOLS, McpOperation
+from .locks import exclusive_lock
+from .storage import Store
+
+_HISTORY = "querySportRecords"
+_DETAIL = "getActivityDetail"
+_LAPS = "queryActivityLapData"
+_FIT_TOOLS = frozenset({"downloadActivityFitFiles", "queryActivityFitFileDownloadUrls"})
+_MAX_HISTORY_DAYS = 31
+_MAX_HISTORY_LIMIT = 20
+_MAX_FIT_ATTEMPTS = 50
+_FIT_QUOTA_SECONDS = 24 * 60 * 60
+_LOCK = threading.RLock()
+
+
+class CorosCommandError(RuntimeError):
+    """A non-sensitive command error suitable for a CLI caller."""
+
+
+def _schema_path(data_dir: Path) -> Path:
+    return data_dir / "raw" / "coros-mcp-tools.json"
+
+
+def _load_schemas(data_dir: Path) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
+    try:
+        saved = json.loads(_schema_path(data_dir).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise CorosCommandError("COROS tool schemas have not been safely discovered") from exc
+    tools = saved.get("tools") if isinstance(saved, dict) else None
+    if not isinstance(tools, list):
+        raise CorosCommandError("saved COROS tool schemas are invalid")
+    schemas: dict[str, dict[str, Any]] = {}
+    for item in tools:
+        if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+            raise CorosCommandError("saved COROS tool schemas are invalid")
+        schema = item.get("inputSchema", item.get("input_schema"))
+        if item["name"] in APPROVED_OPERATION_TOOLS:
+            if not isinstance(schema, dict):
+                raise CorosCommandError("saved COROS input schema is invalid")
+            schemas[item["name"]] = schema
+    return schemas, saved
+
+
+def _validate_arguments(schema: dict[str, Any], arguments: dict[str, Any]) -> None:
+    """Validate the small JSON Schema vocabulary advertised by the saved MCP tools."""
+    if schema.get("type") != "object" or not isinstance(schema.get("properties"), dict):
+        raise CorosCommandError("COROS input schema requires review")
+    properties = schema["properties"]
+    required = schema.get("required", [])
+    if not isinstance(required, list) or not all(isinstance(key, str) for key in required):
+        raise CorosCommandError("COROS input schema requires review")
+    if schema.get("additionalProperties") is False and set(arguments) - set(properties):
+        raise CorosCommandError("arguments are not accepted by the discovered COROS schema")
+    if any(key not in arguments for key in required):
+        raise CorosCommandError("required COROS arguments are missing")
+    for key, value in arguments.items():
+        prop = properties.get(key)
+        if not isinstance(prop, dict):
+            raise CorosCommandError("arguments are not accepted by the discovered COROS schema")
+        kind = prop.get("type")
+        valid = (
+            (kind == "string" and isinstance(value, str))
+            or (kind == "integer" and type(value) is int)
+            or (kind == "number" and type(value) in {int, float})
+            or (
+                kind == "array"
+                and isinstance(value, list)
+                and isinstance(prop.get("items"), dict)
+                and all(
+                    (prop["items"].get("type") == "integer" and type(item) is int)
+                    or (prop["items"].get("type") == "string" and isinstance(item, str))
+                    for item in value
+                )
+            )
+        )
+        if not valid:
+            raise CorosCommandError("COROS arguments do not match the discovered schema")
+
+
+def _date_string(value: date) -> str:
+    return value.strftime("%Y%m%d")
+
+
+def _history_arguments(
+    start: date, end: date, limit: int, sport_type_codes: list[int] | None
+) -> dict[str, Any]:
+    if not isinstance(start, date) or not isinstance(end, date) or start > end:
+        raise CorosCommandError("history dates are invalid")
+    if (end - start).days > _MAX_HISTORY_DAYS:
+        raise CorosCommandError("history range must not exceed 31 days")
+    if type(limit) is not int or not 1 <= limit <= _MAX_HISTORY_LIMIT:
+        raise CorosCommandError("history limit must be between 1 and 20")
+    arguments: dict[str, Any] = {
+        "startDate": _date_string(start),
+        "endDate": _date_string(end),
+        "limit": limit,
+    }
+    if sport_type_codes is not None:
+        if not isinstance(sport_type_codes, list) or not all(
+            type(code) is int for code in sport_type_codes
+        ):
+            raise CorosCommandError("sport type codes must be integer values")
+        arguments["sportTypeCodes"] = sport_type_codes
+    return arguments
+
+
+def _activity_pair(label_id: str, sport_type: int) -> dict[str, Any]:
+    if not isinstance(label_id, str) or not label_id or type(sport_type) is not int:
+        raise CorosCommandError("COROS activity requires a labelId and integer sportType")
+    return {"labelId": label_id, "sportType": sport_type}
+
+
+def _private_response(
+    data_dir: Path, tool: str, schema: dict[str, Any], response: Any
+) -> dict[str, Any]:
+    raw_dir = data_dir / "raw" / "coros-mcp"
+    raw_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    raw_dir.chmod(0o700)
+    payload = {
+        "tool": tool,
+        "schema": schema,
+        "acquired_at": int(time.time()),
+        "response": response,
+    }
+    encoded = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode()
+    digest = hashlib.sha256(encoded).hexdigest()
+    filename = f"{int(time.time())}-{tool}-{digest[:16]}.json"
+    destination = raw_dir / filename
+    temporary = raw_dir / f".{filename}.{secrets.token_hex(12)}.tmp"
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(encoded)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, destination)
+        destination.chmod(0o600)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return {"sha256": digest, "path": str(destination.relative_to(data_dir))}
+
+
+def _extract_response(value: Any) -> Any:
+    """Keep direct structured values only; resource URIs are inert metadata."""
+    if not isinstance(value, dict):
+        return value
+    if value.get("isError"):
+        raise CorosCommandError("COROS tool returned an error; private response review required")
+    if value.get("structuredContent") is not None:
+        return value["structuredContent"]
+    if "json" in value:
+        return value["json"]
+    content = value.get("content")
+    if isinstance(content, list):
+        direct = []
+        for item in content:
+            if not isinstance(item, dict):
+                continue
+            if item.get("type") == "text" and isinstance(item.get("text"), str):
+                try:
+                    direct.append(json.loads(item["text"]))
+                except json.JSONDecodeError:
+                    direct.append({"text": item["text"]})
+            elif item.get("type") in {"resource", "resource_link"}:
+                # Deliberately retain no URI: resolving one could become an unintended request.
+                direct.append({"resource": "not_fetched"})
+        return direct[0] if len(direct) == 1 else direct
+    return value
+
+
+def _records(response: Any) -> list[dict[str, Any]]:
+    value = _extract_response(response)
+    if isinstance(value, str):
+        # COROS history currently returns JSON-encoded display text. Only parse
+        # explicit same-line identity pairs; do not infer IDs from titles or times.
+        records = []
+        for line in value.splitlines():
+            if "LabelId" not in line and "SportType" not in line:
+                continue
+            match = re.fullmatch(
+                r"\s*LabelId\s*:\s*([A-Za-z0-9_-]+)\s*\|\s*SportType\s*:\s*(\d+)\s*",
+                line,
+            )
+            if not match:
+                raise CorosCommandError("unrecognized COROS identity text; schema review required")
+            records.append({"labelId": match[1], "sportType": int(match[2])})
+        if not records:
+            raise CorosCommandError("COROS history text contains no recognized activity pairs")
+    else:
+        records = value.get("activities") if isinstance(value, dict) else value
+    if not isinstance(records, list):
+        raise CorosCommandError("unrecognized COROS history response; schema review required")
+    checked: list[dict[str, Any]] = []
+    for record in records:
+        if not isinstance(record, dict):
+            raise CorosCommandError("invalid COROS activity record")
+        pair = _activity_pair(record.get("labelId"), record.get("sportType"))
+        checked.append({**record, **pair})
+    return checked
+
+
+class CorosCommands:
+    """Synchronous bounded operations for a CLI caller sharing the writer lock."""
+
+    def __init__(self, data_dir: Path, store: Store, invoke: Callable[[McpOperation], Any]):
+        self.data_dir, self.store, self.invoke = data_dir, store, invoke
+
+    def _call(self, tool: str, arguments: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
+        schemas, _ = _load_schemas(self.data_dir)
+        schema = schemas.get(tool)
+        if schema is None:
+            raise CorosCommandError("approved COROS tool is absent from saved schemas")
+        _validate_arguments(schema, arguments)
+        response = self.invoke(McpOperation(tool, arguments))
+        _private_response(self.data_dir, tool, schema, response)
+        return _extract_response(response), schema
+
+    def history(
+        self, start: date, end: date, *, limit: int = 20, sport_type_codes: list[int] | None = None
+    ) -> list[dict[str, Any]]:
+        arguments = _history_arguments(start, end, limit, sport_type_codes)
+        with _LOCK, exclusive_lock(self.data_dir / ".writer.lock"):
+            response, schema = self._call(_HISTORY, arguments)
+            activities = _records(response)
+            provenance = _private_response(self.data_dir, _HISTORY, schema, response)
+            for activity in activities:
+                self.store.upsert_source(
+                    "coros", activity["labelId"], activity, sport=str(activity["sportType"])
+                )
+            self.store.set_state(
+                "coros:last_history", {"provenance": provenance, "count": len(activities)}
+            )
+            return [
+                {"labelId": item["labelId"], "sportType": item["sportType"]} for item in activities
+            ]
+
+    def select(self, label_id: str, sport_type: int) -> None:
+        pair = _activity_pair(label_id, sport_type)
+        with _LOCK, exclusive_lock(self.data_dir / ".writer.lock"):
+            with self.store.connection() as db:
+                row = db.execute(
+                    "SELECT sport FROM source_records WHERE provider='coros' AND external_id=?",
+                    (pair["labelId"],),
+                ).fetchone()
+            if row is None or row["sport"] != str(pair["sportType"]):
+                raise CorosCommandError("activity must be selected from known COROS history")
+            self.store.set_state("coros:selected", pair)
+
+    def _selected(self) -> dict[str, Any]:
+        selected = self.store.get_state("coros:selected")
+        if not isinstance(selected, dict):
+            raise CorosCommandError(
+                "select a known COROS activity before requesting details or FIT"
+            )
+        return _activity_pair(selected.get("labelId"), selected.get("sportType"))
+
+    def detail(self) -> dict[str, Any]:
+        with _LOCK, exclusive_lock(self.data_dir / ".writer.lock"):
+            pair = self._selected()
+            response, schema = self._call(_DETAIL, pair)
+            provenance = _private_response(self.data_dir, _DETAIL, schema, response)
+            return {"source": pair, "provenance": provenance}
+
+    def laps(self) -> dict[str, Any]:
+        with _LOCK, exclusive_lock(self.data_dir / ".writer.lock"):
+            pair = self._selected()
+            response, schema = self._call(_LAPS, pair)
+            provenance = _private_response(self.data_dir, _LAPS, schema, response)
+            return {"source": pair, "provenance": provenance}
+
+    def fit(self, *, tool: str = "queryActivityFitFileDownloadUrls") -> dict[str, Any]:
+        if tool not in _FIT_TOOLS:
+            raise CorosCommandError("FIT operation is not approved")
+        with _LOCK, exclusive_lock(self.data_dir / ".writer.lock"):
+            pair = self._selected()
+            status_key = f"coros:fit:{pair['labelId']}:{pair['sportType']}"
+            previous = self.store.get_state(status_key)
+            if isinstance(previous, dict) and previous.get("status") == "downloaded":
+                return {"source": pair, "status": "already_downloaded"}
+            quota = self.store.get_state("coros:fit_quota") or {
+                "started_at": int(time.time()),
+                "attempts": 0,
+            }
+            now = int(time.time())
+            if now - int(quota.get("started_at", now)) >= _FIT_QUOTA_SECONDS:
+                quota = {"started_at": now, "attempts": 0}
+            if int(quota.get("attempts", 0)) >= _MAX_FIT_ATTEMPTS:
+                raise CorosCommandError("COROS FIT attempt quota reached; retry after 24 hours")
+            quota["attempts"] = int(quota.get("attempts", 0)) + 1
+            self.store.set_state("coros:fit_quota", quota)
+            self.store.set_state(status_key, {"status": "requested", "attempt": quota["attempts"]})
+            try:
+                response, schema = self._call(tool, {**pair, "limit": 1})
+            except Exception:
+                self.store.set_state(status_key, {"status": "failed", "attempt": quota["attempts"]})
+                raise
+            provenance = _private_response(self.data_dir, tool, schema, response)
+            self.store.set_state(status_key, {"status": "available", "provenance": provenance})
+            return {"source": pair, "status": "available", "provenance": provenance}
+
+    def mark_fit_downloaded(self) -> None:
+        """Called only by the download owner after private bytes were safely stored."""
+        with _LOCK, exclusive_lock(self.data_dir / ".writer.lock"):
+            pair = self._selected()
+            self.store.set_state(
+                f"coros:fit:{pair['labelId']}:{pair['sportType']}", {"status": "downloaded"}
+            )

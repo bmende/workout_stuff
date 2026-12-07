@@ -7,6 +7,7 @@ __pycache__/
 
 # Private local application state and data
 .coaching/
+.live-verification-permission.json
 data/
 *.sqlite
 *.sqlite3

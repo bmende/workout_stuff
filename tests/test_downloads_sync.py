@@ -23,23 +23,9 @@ def test_coros_fit_download_url_validation():
         assert_public_host("mcp.coros.com", private)
 
 
-class ResponseContext:
-    def __init__(self, response):
-        self.response = response
-
-    def __enter__(self):
-        return self.response
-
-    def __exit__(self, exc_type, exc, traceback):
-        return False
-
-
-class FakeStreamClient:
-    def __init__(self, responses):
-        self.responses = iter(responses)
-
-    def stream(self, method, url, headers):
-        return ResponseContext(next(self.responses))
+def transport_for(*responses):
+    responses = iter(responses)
+    return httpx.MockTransport(lambda request: next(responses))
 
 
 def public_resolver(host, port, type):
@@ -57,7 +43,7 @@ def test_coros_fit_download_rejects_redirect_downgrade_and_oversize(tmp_path):
             "https://mcp.coros.com/file.fit",
             tmp_path / "x.fit",
             {"mcp.coros.com"},
-            client=FakeStreamClient([downgrade]),
+            test_transport=transport_for(downgrade),
             resolver=public_resolver,
         )
 
@@ -67,7 +53,7 @@ def test_coros_fit_download_rejects_redirect_downgrade_and_oversize(tmp_path):
             "https://mcp.coros.com/file.fit",
             tmp_path / "x.fit",
             {"mcp.coros.com"},
-            client=FakeStreamClient([oversized]),
+            test_transport=transport_for(oversized),
             resolver=public_resolver,
             max_bytes=10,
         )
@@ -78,7 +64,7 @@ def test_coros_fit_download_rejects_redirect_downgrade_and_oversize(tmp_path):
             "https://mcp.coros.com/file.fit",
             tmp_path / "x.fit",
             {"mcp.coros.com"},
-            client=FakeStreamClient([malformed]),
+            test_transport=transport_for(malformed),
             resolver=public_resolver,
         )
 
