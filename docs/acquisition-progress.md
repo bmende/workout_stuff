@@ -37,6 +37,27 @@ COROS history used JSON-encoded display text with explicit LabelId/SportType pai
 the parser accepts those fields conservatively and retains the source response.
 Strava streams used keyed objects, now normalized without discarding metadata.
 
+## Confirmed live comparison closeout
+
+A native-run FIT and a user-confirmed Wahoo-synced cycling FIT downloaded,
+validated and decoded successfully. The user explicitly confirmed one run and
+one ride identity pair for comparison only. Four bounded read-only Strava GETs
+retrieved details and six requested stream fields for these two activities.
+Private owner-only machine-readable and human-readable reports retain source
+identifiers, acquisition metadata, raw/file hashes, parser version, requested and
+returned metadata, units, coverage, timing rules and unavailable-field reasons.
+No raw samples, identifiers or exact workout metrics are included in this document.
+
+Both pairs had matching FIT record/Strava time sample counts and elapsed spans.
+The run returned all requested fields; cycling power was absent, as expected for
+an outdoor ride without a power meter. FIT timestamp gaps and lap coverage were
+reported rather than silently filled. The reports do not establish per-sample
+value equality, GPS/route equivalence, or byte identity with a Wahoo-device original.
+Strava laps were not retrieved. Wahoo origin is based on user confirmation, not
+independent device attestation. No application source links or merges were created.
+This completes the bounded aggregate comparison, not every acceptance criterion
+of the broader implementation plan. No additional live calls are needed for closeout.
+
 ## Scheduled FIT acquisition checkpoint
 
 The disabled-by-default COROS job now includes a direct FIT queue with per-item
@@ -57,8 +78,9 @@ when scheduler and quota clocks differ. No live scheduler invocation was perform
   it counted against the original authorized live attempt budget. The user later
   explicitly permitted further purposeful attempts. A subsequent native-run FIT
   and a cycling FIT both downloaded and decoded successfully; exact bytes and
-  response provenance are private. Wahoo origin and cross-provider identity/fidelity
-  are not yet verified and no source links were created.
+  response provenance are private. Wahoo origin was subsequently user-confirmed;
+  the explicitly confirmed comparison pairs are covered above. No source links
+  were created.
 - `sync run-due` now constructs bounded summary jobs for authorized providers.
   It performs no network requests unless the provider is explicitly enabled and due.
   Each job covers at most seven days and 20 summaries; failures are independent.
@@ -86,5 +108,10 @@ Earlier acquisition checkpoint: 96 tests passed, two skipped; Ruff passed. A pro
 HTTPResponse adapter regression now covers pinned transport response consumption;
 embedded FIT byte preservation/idempotence also has synthetic coverage. Review
 added schema-dependent FIT arguments, but this is not a confirmed diagnosis of
-the live type error and no live retry was performed. This is not a claim
-that FIT retrieval, automated acquisition or cross-provider fidelity is complete.
+the live type error. Later authorized retries and comparison are recorded above.
+This earlier checkpoint alone was not evidence of live FIT or comparison success.
+
+The bounded acquisition task is closed. Remaining broader work includes fuller
+analytics/fixture acceptance, complete retry-header handling and a runnable container
+persistence check; container execution remains unverified where the daemon is
+unavailable. Scheduled acquisition has offline coverage only and remains disabled.

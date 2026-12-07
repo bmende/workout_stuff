@@ -122,19 +122,30 @@ The `coros_allowed_hosts` setting does not expand this endpoint allowlist.
 **Live authentication checkpoint:** user-run verification succeeded for Strava
 with `read` and `activity:read_all`, and for COROS authorization plus a subsequent
 `coros tools` connection using stored credentials at the US regional endpoint.
-Activity queries, FIT retrieval and token refresh after expiry remain unverified.
+Bounded activity queries, run FIT retrieval and user-confirmed Wahoo-synced ride
+FIT retrieval subsequently succeeded. Token refresh after expiry remains unverified live.
 COROS browser authorization has a five-minute deadline. Provider requirements may
 vary; unsupported metadata fails closed rather than guessing.
 The adapter accepts an unambiguous advertised `read`, `mcp:read`, `mcp` or
 `mcp.tools` scope and COROS-hosted OAuth metadata. Public COROS metadata advertises
 `mcp.tools`; this is an MCP access grant, not a provider-enforced read-only scope.
-The application restricts this connection to discovery and never invokes tools.
+The application restricts tool invocation to its allowlisted read/acquisition operations.
 It does not support arbitrary
 third-party identity providers. Automated tests use synthetic credentials and
 injected transports; they do not access live accounts. Bounded live history and
-detail/stream queries have subsequently succeeded; FIT retrieval and Wahoo file
-fidelity remain unverified. See [acquisition progress](docs/acquisition-progress.md)
-for the new commands, verified behavior and remaining limitations.
+detail/stream queries have subsequently succeeded. A private comparison of explicitly
+confirmed run and Wahoo-synced ride pairs verified aggregate coverage and timing;
+it did not establish per-sample equality, GPS equivalence, or original-device-byte
+identity. See [acquisition progress](docs/acquisition-progress.md) for verified
+behavior and remaining limitations.
+
+Power provenance matters: treat power without a confirmed meter as estimated,
+not measured. For this user's current equipment, outdoor rides have no power
+meter; trainer-based virtual rides can have measured trainer power. Missing outdoor
+ride power is expected, not an acquisition defect. Preserve source/device metadata
+and flag conflicts; do not classify every ride's power as measured or use estimates
+as ground truth for power-based metrics. This is an analysis policy, not a claim
+that automated equipment-aware classification is implemented.
 
 ## Current commands
 
