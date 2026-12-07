@@ -94,8 +94,10 @@ when scheduler and quota clocks differ. No live scheduler invocation was perform
   valid numeric/HTTP-date Retry-After values on retryable responses, with at most
   three requests and a 30-second per-wait cap. Longer requested waits fail without
   sleeping or retrying early and expose safe delay metadata. Malformed values use
-  bounded fallback backoff. Scheduler-wide propagation of long provider delays is
-  not yet implemented. Truncated sync windows do not advance checkpoints.
+  bounded fallback backoff. The scheduler persists the larger of provider cooldown
+  and normal backoff, measured from callback completion; restart tests verify no
+  early retry. Invalid delay metadata falls back safely and unrepresentably long
+  delays fail closed. Truncated sync windows do not advance checkpoints.
 - Source payload provenance and schema compatibility need continued review before
   claiming the complete original implementation milestone.
 - Live verification permission is time-limited and must be renewed before expiry
@@ -119,9 +121,10 @@ The bounded acquisition task is closed. A subsequent offline hardening pass adde
 non-empty synthetic FIT/FIT.GZ tests through the real decoder (including sentinel
 and absent HR, gaps, lap units/timestamps, original bytes and reproducibility),
 keyed Strava stream normalization/metadata regressions, and bounded Retry-After
-client tests. Full suite: 138 passed, two skipped; Ruff and privacy checks passed.
-These tests do not establish richer time-weighted/pause-aware FIT analytics.
-Remaining broader work includes those analytics, scheduler propagation of long
-provider delays and a runnable container persistence check. Container execution
+client tests. A follow-up added persisted scheduler cooldowns and controlled-clock
+restart/invalid-delay tests. Full suite: 147 passed, two skipped; Ruff and privacy
+checks passed. These tests do not establish richer time-weighted/pause-aware FIT
+analytics. Remaining broader work includes those analytics and a runnable container
+persistence check. Container execution
 remains unverified where the daemon is unavailable. Scheduled acquisition has
 offline coverage only and remains disabled.

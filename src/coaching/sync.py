@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 
 from .locks import ProcessLocked, exclusive_lock
+from .strava import StravaRateLimitError
 
 
 class Scheduler:
@@ -96,14 +98,33 @@ class Scheduler:
                                 ((now + interval).isoformat(), encoded, provider),
                             )
                         outcome[provider] = "ok"
-                    except Exception:
+                    except Exception as exc:
                         count = int(row["retry_count"] or 0) + 1
                         delay = min(self.RETRY_BASE * 2 ** min(count - 1, 8), self.RETRY_MAX)
+                        # Provider cooldown starts when the failed callback ends,
+                        # not when the batch began (other jobs may have taken time).
+                        failed_at = max(now, self.clock())
+                        try:
+                            retry_at = failed_at + delay
+                        except OverflowError:
+                            retry_at = datetime.max.replace(tzinfo=UTC)
+                        if isinstance(exc, StravaRateLimitError):
+                            seconds = exc.retry_after_seconds
+                            if (
+                                type(seconds) in (int, float)
+                                and math.isfinite(seconds)
+                                and seconds >= 0
+                            ):
+                                try:
+                                    retry_at = max(retry_at, failed_at + timedelta(seconds=seconds))
+                                except OverflowError:
+                                    # Never shorten an unrepresentably long cooldown.
+                                    retry_at = datetime.max.replace(tzinfo=UTC)
                         with self.store.connection() as db:
                             db.execute(
                                 """UPDATE sync_attempts SET retry_after_at=?,retry_count=?,
                                 last_outcome='failed' WHERE provider=?""",
-                                ((now + delay).isoformat(), count, provider),
+                                (retry_at.isoformat(), count, provider),
                             )
                         outcome[provider] = "failed"
         except ProcessLocked:
