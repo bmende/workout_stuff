@@ -20,8 +20,10 @@ from .acquisition_storage import (
     projected_evidence,
     record_component,
 )
+from .fit_storage import MIGRATION_3
+from .sqlite_ids import next_positive_rowid_sql
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 INVENTORY_DEFAULT_LIMIT = 20
 INVENTORY_MAX_LIMIT = 100
 _MAX_SQLITE_INTEGER = (1 << 63) - 1
@@ -74,7 +76,7 @@ CREATE TABLE IF NOT EXISTS sync_attempts (
     enabled INTEGER NOT NULL DEFAULT 0
 );
 """
-_MIGRATIONS = {1: _MIGRATION_1, 2: MIGRATION_2}
+_MIGRATIONS = {1: _MIGRATION_1, 2: MIGRATION_2, 3: MIGRATION_3}
 
 
 def utc_now() -> str:
@@ -206,9 +208,12 @@ class Store:
         raw_json, fetched_at = json.dumps(payload, sort_keys=True), utc_now()
         with acquisition_write(db):
             db.execute(
-                """INSERT INTO source_records(provider, external_id, raw_json, fetched_at)
-                   VALUES (?, ?, '{}', ?) ON CONFLICT(provider, external_id) DO NOTHING""",
-                (provider, external_id, fetched_at),
+                f"""INSERT INTO source_records(id, provider, external_id, raw_json, fetched_at)
+                   SELECT {next_positive_rowid_sql('source_records')}, ?, ?, '{{}}', ?
+                   WHERE NOT EXISTS (
+                       SELECT 1 FROM source_records WHERE provider=? AND external_id=?
+                   )""",
+                (provider, external_id, fetched_at, provider, external_id),
             )
             source_id = db.execute(
                 "SELECT id FROM source_records WHERE provider=? AND external_id=?",
@@ -277,10 +282,14 @@ class Store:
         """Persist original-file provenance once; ``False`` means known content."""
         with self.connection() as db:
             cursor = db.execute(
-                """INSERT OR IGNORE INTO original_files(
-                    sha256, relative_path, source, acquired_at, parser_version, bytes
-                ) VALUES (?, ?, ?, ?, ?, ?)""",
-                (sha256, relative_path, source, utc_now(), parser_version, byte_count),
+                f"""INSERT OR IGNORE INTO original_files(
+                    rowid, sha256, relative_path, source, acquired_at, parser_version, bytes
+                ) SELECT {next_positive_rowid_sql('original_files')}, ?, ?, ?, ?, ?, ?
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM original_files WHERE sha256=? OR relative_path=?
+                )""",
+                (sha256, relative_path, source, utc_now(), parser_version, byte_count,
+                 sha256, relative_path),
             )
             return cursor.rowcount == 1
 

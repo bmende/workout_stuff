@@ -12,6 +12,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
+from .sqlite_ids import next_positive_rowid_sql
+
 MIGRATION_2 = """
 CREATE TABLE component_acquisitions (
     id INTEGER PRIMARY KEY,
@@ -234,14 +236,19 @@ def _append(
     key = (source_id, component, status, parser_version, normalizer_version,
            _sha256(raw_json), fingerprint, json_text(identity))
     db.execute(
-        """INSERT INTO component_acquisitions (
-               source_record_id, component, status, parser_version, normalizer_version,
+        f"""INSERT INTO component_acquisitions (
+               id, source_record_id, component, status, parser_version, normalizer_version,
                raw_sha256, matching_fingerprint, identity_json, raw_json, provenance_json,
                fetched_at, evidence_schema_version, evidence_json
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT (source_record_id, component, status, parser_version, normalizer_version,
-                        raw_sha256, matching_fingerprint, identity_json) DO NOTHING""",
-        (*key, raw_json, provenance_json, fetched_at, EVIDENCE_SCHEMA_VERSION, evidence_json),
+           ) SELECT {next_positive_rowid_sql('component_acquisitions')},
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+           WHERE NOT EXISTS (
+               SELECT 1 FROM component_acquisitions
+               WHERE source_record_id=? AND component=? AND status=? AND parser_version=?
+                     AND normalizer_version=? AND raw_sha256=? AND matching_fingerprint=?
+                     AND identity_json=?
+           )""",
+        (*key, raw_json, provenance_json, fetched_at, EVIDENCE_SCHEMA_VERSION, evidence_json, *key),
     )
     acquisition_id = db.execute(
         """SELECT id FROM component_acquisitions

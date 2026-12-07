@@ -35,6 +35,54 @@ Keep unresolved state/files visible without guessing from time, title or uniquen
 Stage and validate bytes before committing acquisition, relation and completion;
 reconcile orphan promoted bytes after interrupted commits without inventing links.
 
+### Schema 3: explicit legacy COROS FIT verification
+
+`Store.migrate()` upgrades the database only. It neither opens FIT originals nor
+verifies old download markers. The Python API
+`coaching.legacy_fit.verify_legacy_coros_fit_associations(store, limit=5, cursor=0)`
+requires a migrated store and acquires the existing `.writer.lock` in the database's
+data directory. Call it without already holding the lock. Each page handles up to
+20 marker rows, with at most 50 MB of file bytes hashed per candidate. Pass the
+returned `next_cursor` to resume until it is `None`. The cursor and each outcome's
+`state_id` are local row IDs, not provider labels. Restart at zero to retry unresolved
+rows or after database maintenance that can reassign row IDs, such as `VACUUM`.
+
+Verification checks the saved source identity, retained claims, original metadata,
+and the bytes of the owner-only file. It blocks a retained quarantine on the same
+source, contradictory claims, and claims for the same label on a different source
+row. If an indexed evidence range exceeds 100 records, the candidate stays unresolved
+rather than being accepted from a partial scan. Legacy markers contain only a label
+and sport pair: they cannot distinguish exact-pair reuse without retained evidence,
+and a verified relation does not prove which historical row wrote the marker.
+
+The API does not fetch, parse or infer identity from FIT bytes. A verified relation
+is the completion record; it and the immutable FIT acquisition commit together.
+Independent sources may reference the same original. Schema guards protect source
+identity once an acquisition references it and protect a verified original's digest,
+origin, path and byte count. Normal summary refresh and duplicate original imports
+still work. SQLite replacement cannot overwrite retained component acquisitions,
+and a retained quarantined identity observation blocks verification independently
+of the component status. Existing source and original rows at ID `-1` are preserved
+and do not block unrelated inserts. An insert that actually assigns ID `-1` to a
+source, original, or acquisition is rejected to distinguish it from SQLite's
+implicit-ID placeholder. Files, old markers and canonical links are not changed.
+
+Unresolved outcomes return reason codes without raw values, identities or paths.
+Missing, blank, or undecodable legacy timestamp text leaves that candidate unresolved
+without interrupting the rest of the page. Nonpositive marker row IDs are unsupported
+and fail the page. The verifier checks that the database pathname still names the
+pinned directory and database before
+and after opening SQLite and before commit. A detected swap aborts the active
+transaction; earlier candidates may already have committed. These are checks at
+transaction boundaries, not an atomic name binding for SQLite or its WAL. Keep the
+namespace stable and parent directories trusted during verification. The owner-only
+storage and cooperative lock do not protect against an actor who can swap and restore
+paths between checks, or against same-user or privileged changes after verification.
+
+This API is not connected to the manual FIT command or scheduler. Those paths
+still use legacy markers. Recovery of orphan promoted bytes and shared verified
+completion for manual and queued retrieval are still pending under L2.
+
 ## 2. One durable acquisition service
 
 Replace rolling-window-only work selection with durable discovery and component

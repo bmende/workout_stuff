@@ -14,10 +14,15 @@ class ProcessLocked(RuntimeError):
 
 
 @contextmanager
-def exclusive_lock(path: Path):
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+def exclusive_lock(path: Path, *, dir_fd: int | None = None):
+    if dir_fd is None:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    elif path.name != str(path):
+        raise ValueError("directory-relative lock requires a basename")
     try:
-        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        fd = os.open(
+            path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=dir_fd
+        )
     except OSError as exc:
         raise ProcessLocked("writer lock is unavailable or unsafe") from exc
     try:
