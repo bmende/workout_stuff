@@ -94,7 +94,56 @@ def parser() -> argparse.ArgumentParser:
             help="documented COROS MCP endpoint (regional endpoints must be selected explicitly)",
         )
     sub.add_parser("check-private-artifacts", help="fail on private Git candidate paths")
+    # Share argument definitions and handlers with the compatibility spellings.
+    legacy = dict(sub.choices)
+    for provider, actions in {
+        "strava": ("authorize", "activities", "activity", "streams", "sync"),
+        "coros": ("authorize", "activities", "activity", "laps", "fetch-fit", "tools", "sync"),
+    }.items():
+        group = sub.add_parser(
+            provider, help=f"{provider.upper()} authorization and activity commands"
+        )
+        children = group.add_subparsers(dest="provider_action", required=True)
+        for action in actions:
+            old_action = "detail" if provider == "coros" and action == "activity" else action
+            old_action = "activities" if provider == "coros" and action == "sync" else old_action
+            old_name = f"{provider}-{old_action}"
+            child = children.add_parser(action, parents=[legacy[old_name]], add_help=False)
+            child.set_defaults(command=old_name)
+            if provider == "coros" and action in {"activity", "laps", "fetch-fit"}:
+                child.add_argument("label_id", help="activity ID returned by COROS history")
+                child.add_argument("--sport-type", type=int, required=True)
+                child.set_defaults(explicit_coros_pair=True)
+    sync_group = sub.add_parser("sync", help="control externally scheduled acquisition")
+    sync_actions = sync_group.add_subparsers(dest="sync_action", required=True)
+    for action in ("enable", "disable", "run-due"):
+        old_name = f"sync-{action}"
+        child = sync_actions.add_parser(action, parents=[legacy[old_name]], add_help=False)
+        child.set_defaults(command=old_name)
+    sync_status = sync_actions.add_parser("status", help="show persisted scheduling state")
+    sync_status.set_defaults(command="sync-status")
     return result
+
+
+def _coros_pair_command(commands, args):
+    # Selection and execution share one lock so another process cannot replace
+    # the selected pair between these operations.
+    with commands._writer_lock():
+        prior = commands.writer_locked
+        commands.writer_locked = True
+        try:
+            commands.select(args.label_id, args.sport_type)
+            if args.command == "coros-detail":
+                return commands.detail()
+            if args.command == "coros-laps":
+                return commands.laps()
+            from .coros_fit import fetch_selected_fit
+
+            return fetch_selected_fit(
+                commands, allowed_hosts=args.approved_host, direct=not args.url_delivery
+            )
+        finally:
+            commands.writer_locked = prior
 
 
 def _confirm_keep(prompt: str) -> bool:
@@ -254,7 +303,9 @@ def main(argv: list[str] | None = None) -> int:
             lambda operation: invoke_coros_operation(settings.data_dir, operation),
         )
         try:
-            if args.command == "coros-activities":
+            if getattr(args, "explicit_coros_pair", False):
+                output = _coros_pair_command(commands, args)
+            elif args.command == "coros-activities":
                 output = commands.history(
                     date.fromisoformat(args.start),
                     date.fromisoformat(args.end),
@@ -363,6 +414,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.command in {"sync-enable", "sync-disable"}:
         scheduler.set_enabled(args.provider, args.command == "sync-enable")
         print(json.dumps({"provider": args.provider, "enabled": args.command == "sync-enable"}))
+        return 0
+    if args.command == "sync-status":
+        print(json.dumps(scheduler.status(), sort_keys=True))
         return 0
     if args.command == "sync-run-due":
         from .provider_jobs import provider_jobs

@@ -2,14 +2,19 @@
 
 ## Available commands
 
-- `coaching strava-activities --start YYYY-MM-DD --end YYYY-MM-DD --limit 20 --pages 1`
-- `coaching strava-activity ACTIVITY_ID`
-- `coaching strava-streams ACTIVITY_ID --keys time,distance,heartrate,watts`
-- `coaching strava-sync --start YYYY-MM-DD --end YYYY-MM-DD --limit 20 --pages 1`
-- `coaching coros-activities --start YYYY-MM-DD --end YYYY-MM-DD --limit 20`
-- `coaching coros-select LABEL_ID SPORT_TYPE`
-- `coaching coros-detail`
-- `coaching coros-laps`
+- `coaching strava activities --start YYYY-MM-DD --end YYYY-MM-DD --limit 20 --pages 1`
+- `coaching strava activity ACTIVITY_ID`
+- `coaching strava streams ACTIVITY_ID --keys time,distance,heartrate,watts`
+- `coaching strava sync --start YYYY-MM-DD --end YYYY-MM-DD --limit 20 --pages 1`
+- `coaching coros activities --start YYYY-MM-DD --end YYYY-MM-DD --limit 20`
+- `coaching coros sync --start YYYY-MM-DD --end YYYY-MM-DD --limit 20` (same persisted history)
+- `coaching coros activity LABEL_ID --sport-type SPORT_TYPE`
+- `coaching coros laps LABEL_ID --sport-type SPORT_TYPE`
+
+Earlier flat commands remain compatibility aliases. The nested COROS commands
+select a known history pair and execute under one lock; no separate selection
+step is required. Scheduling controls are `coaching sync status|enable|disable|run-due`;
+`enable` and `disable` additionally require a provider name.
 
 Strava queries return private activity data to stdout; redirect only to protected
 storage and do not paste output publicly. Explicit sync persists summaries. Dates
@@ -34,14 +39,14 @@ Strava streams used keyed objects, now normalized without discarding metadata.
 
 ## Remaining work and known limitations
 
-- `coaching coros-fetch-fit` requests one selected activity using direct delivery;
+- `coaching coros fetch-fit LABEL_ID --sport-type SPORT_TYPE` requests one known activity using direct delivery;
   `--url-delivery --approved-host VERIFIED_HOST` explicitly selects URL delivery.
   Only a standard embedded binary resource or an explicit structured downloadUrl
   is accepted. Other formats and unverified hosts fail closed. A first live run-FIT
   attempt failed with an internal type error before a usable response was retained;
   it counts against the authorized live attempt budget. No live FIT is stored or
   claimed verified. A ride FIT has not been requested.
-- `sync-run-due` now constructs bounded summary jobs for authorized providers.
+- `sync run-due` now constructs bounded summary jobs for authorized providers.
   It performs no network requests unless the provider is explicitly enabled and due.
   Each job covers at most seven days and 20 summaries; failures are independent.
   COROS scheduled FIT acquisition is not configured pending manual FIT proof.
@@ -55,7 +60,14 @@ Strava streams used keyed objects, now normalized without discarding metadata.
 - Live verification permission is time-limited and must be renewed before expiry
   or a live task likely to overrun it. Saved credentials alone do not renew consent.
 
-Offline checkpoint: 96 tests passed, two skipped; Ruff passed. A production
+Nested CLI checkpoint: 119 tests passed, two skipped; Ruff and the repository
+privacy check passed. The new regression tests cover compatibility routing,
+required COROS identity pairs, shared-lock execution, unknown-pair rejection,
+main-command dispatch including FIT options, and disabled scheduling. Independent
+review found no blocking defects; the noted dispatch coverage gap was addressed.
+No live requests were made for this refactor.
+
+Earlier acquisition checkpoint: 96 tests passed, two skipped; Ruff passed. A production
 HTTPResponse adapter regression now covers pinned transport response consumption;
 embedded FIT byte preservation/idempotence also has synthetic coverage. Review
 added schema-dependent FIT arguments, but this is not a confirmed diagnosis of

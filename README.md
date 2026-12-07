@@ -78,9 +78,9 @@ then explicitly start the browser-consent flow. On first use, the setup wizard
 can safely prompt for the application credentials (the secret input is hidden):
 
 ```bash
-coaching strava-authorize --configure
+coaching strava authorize --configure
 # Prints the URL rather than asking the desktop browser to open it:
-coaching strava-authorize --configure --print-url
+coaching strava authorize --configure --print-url
 ```
 
 `--configure` reviews existing credentials before authorization: it shows the
@@ -89,7 +89,7 @@ secret without displaying it. Enter accepts the default of keeping each value;
 answer no to enter a replacement. Missing values are prompted for directly.
 The selected values are saved and used for that authorization attempt; later
 commands retain normal environment-over-file precedence.
-After initial setup, use `coaching strava-authorize` without `--configure`.
+After initial setup, use `coaching strava authorize` without `--configure`.
 
 The command requests only `read` and `activity:read_all`; it validates a
 single-use callback state and granted scopes, then atomically stores the returned
@@ -106,9 +106,9 @@ Python `mcp` SDK to **1.30.0**, verified against its
 Authorize and discover schemas explicitly:
 
 ```bash
-coaching coros-authorize             # opens browser consent; does not fetch activities
-coaching coros-authorize --print-url # prints consent URL instead
-coaching coros-tools                 # stored authorization only; never opens a browser
+coaching coros authorize             # opens browser consent; does not fetch activities
+coaching coros authorize --print-url # prints consent URL instead
+coaching coros tools                 # stored authorization only; never opens a browser
 ```
 
 Tokens, registration information and full tool schemas remain in the private data
@@ -121,7 +121,7 @@ The `coros_allowed_hosts` setting does not expand this endpoint allowlist.
 
 **Live authentication checkpoint:** user-run verification succeeded for Strava
 with `read` and `activity:read_all`, and for COROS authorization plus a subsequent
-`coros-tools` connection using stored credentials at the US regional endpoint.
+`coros tools` connection using stored credentials at the US regional endpoint.
 Activity queries, FIT retrieval and token refresh after expiry remain unverified.
 COROS browser authorization has a five-minute deadline. Provider requirements may
 vary; unsupported metadata fails closed rather than guessing.
@@ -144,10 +144,30 @@ coaching status
 coaching import-fit /private/path/activity.fit
 coaching review-fit SHA256
 coaching totals
-coaching strava-authorize
-coaching coros-connect
+coaching strava authorize
+coaching strava activities --start YYYY-MM-DD --end YYYY-MM-DD
+coaching strava activity ACTIVITY_ID
+coaching strava streams ACTIVITY_ID --keys time,distance,heartrate
+coaching strava sync --start YYYY-MM-DD --end YYYY-MM-DD
+coaching coros authorize
+coaching coros tools
+coaching coros activities --start YYYY-MM-DD --end YYYY-MM-DD
+coaching coros activity LABEL_ID --sport-type CODE
+coaching coros laps LABEL_ID --sport-type CODE
+coaching coros fetch-fit LABEL_ID --sport-type CODE
+coaching coros sync --start YYYY-MM-DD --end YYYY-MM-DD
 coaching check-private-artifacts
 ```
+
+Provider commands use `coaching <provider> <action>`; scheduling controls use
+`coaching sync <action>`. The earlier flat spellings remain compatibility aliases,
+including the selected-activity COROS workflow. New COROS activity/laps/FIT commands
+require an exact ID and sport code already returned by history. Selection and
+execution hold one writer lock. `coros sync` currently performs the same bounded,
+persisted history acquisition as `coros activities`; it does not download FITs.
+Strava query output may contain private health/location data; do not share it
+publicly. See [acquisition progress](docs/acquisition-progress.md) for bounds and
+remaining limitations.
 
 The service modules implement provider authorization state validation, atomic
 rotating-token storage, read-only Strava API access, COROS MCP schema discovery,
@@ -158,22 +178,23 @@ Scheduled work is disabled by default. An external schedulerâ€”not this programâ
 must invoke it, for example:
 
 ```cron
-15 * * * * /path/to/venv/bin/coaching --data-dir /private/data sync-run-due
+15 * * * * /path/to/venv/bin/coaching --data-dir /private/data sync run-due
 ```
 
 Enable a provider only after its authorization/configuration is complete:
 
 ```bash
-coaching sync-enable strava
-coaching sync-disable strava
-coaching sync-run-due
+coaching sync status
+coaching sync enable strava
+coaching sync disable strava
+coaching sync run-due
 ```
 
 Authorized providers now have bounded seven-day summary jobs. An enabled provider
 without credentials reports `not_configured`. COROS FIT downloads are not yet part
 of scheduled jobs. Jobs share the manual writer lock and persist retry/due state.
 No external scheduler is installed by these commands. A periodic local invocation
-could use an OS scheduler to run `/absolute/path/to/.venv/bin/coaching sync-run-due`;
+could use an OS scheduler to run `/absolute/path/to/.venv/bin/coaching sync run-due`;
 leave it unconfigured until manual acquisition and backups are verified.
 
 ## Provider and deployment boundaries
