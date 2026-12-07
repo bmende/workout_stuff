@@ -48,6 +48,21 @@ def _inventory_offset(value: str) -> int:
     return offset
 
 
+class _CommandChoices(dict):
+    """Keep compatibility lookups while advertising only current commands.
+
+    argparse uses membership/indexing to dispatch and iteration to format choices
+    in help and invalid-command errors.
+    """
+
+    def __iter__(self):
+        return (name for name in super().__iter__() if name not in self.hidden)
+
+    def __init__(self, choices, hidden):
+        super().__init__(choices)
+        self.hidden = hidden
+
+
 def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(prog="coaching", description="Private local activity review")
     result.add_argument(
@@ -81,11 +96,20 @@ def parser() -> argparse.ArgumentParser:
         help="review and optionally replace Strava application credentials before authorization",
     )
     for name in ("strava-activities", "strava-sync"):
-        command = sub.add_parser(name, help="bounded Strava summary query or explicit sync")
-        command.add_argument("--start", required=True, help="inclusive UTC date YYYY-MM-DD")
-        command.add_argument("--end", required=True, help="inclusive UTC date YYYY-MM-DD")
-        command.add_argument("--limit", type=int, default=20)
-        command.add_argument("--pages", type=int, default=1)
+        is_sync = name == "strava-sync"
+        command = sub.add_parser(
+            name, help="explicitly sync Strava summaries" if is_sync else "query Strava summaries"
+        )
+        command.add_argument("--start", required=is_sync, help="inclusive UTC date YYYY-MM-DD")
+        command.add_argument("--end", required=is_sync, help="inclusive UTC date YYYY-MM-DD")
+        command.add_argument(
+            "--limit",
+            type=int,
+            default=20 if is_sync else 10,
+            help=("activities per page" if is_sync else "total activities")
+            + " (default: %(default)s)",
+        )
+        command.add_argument("--pages", type=int, default=1, help="page cap (default: %(default)s)")
     detail = sub.add_parser("strava-activity", help="query one Strava activity")
     detail.add_argument("activity_id")
     streams = sub.add_parser("strava-streams", help="query selected Strava activity streams")
@@ -165,6 +189,13 @@ def parser() -> argparse.ArgumentParser:
             "--offset", type=_inventory_offset, default=0, help="skip this many rows"
         )
         listing.add_argument("--json", action="store_true", help="emit a JSON array with UTC times")
+    hidden = {name for name in legacy if name.startswith(("strava-", "coros-", "sync-"))}
+    # argparse has no public facility for accepted-but-hidden subcommands.
+    sub._choices_actions[:] = [
+        action for action in sub._choices_actions if action.dest not in hidden
+    ]
+    choices = _CommandChoices(sub.choices, hidden)
+    sub.choices = sub._name_parser_map = choices
     return result
 
 
@@ -533,9 +564,16 @@ def main(argv: list[str] | None = None) -> int:
                     TokenStore(settings.token_path),
                 )
                 if args.command in {"strava-activities", "strava-sync"}:
-                    start = datetime.strptime(args.start, "%Y-%m-%d").replace(tzinfo=UTC)
-                    end = datetime.strptime(args.end, "%Y-%m-%d").replace(tzinfo=UTC) + timedelta(
-                        days=1
+                    start = (
+                        datetime.strptime(args.start, "%Y-%m-%d").replace(tzinfo=UTC)
+                        if args.start is not None
+                        else None
+                    )
+                    end = (
+                        datetime.strptime(args.end, "%Y-%m-%d").replace(tzinfo=UTC)
+                        + timedelta(days=1)
+                        if args.end is not None
+                        else None
                     )
                     kwargs = dict(
                         after=start, before=end, per_page=args.limit, max_pages=args.pages
@@ -543,14 +581,16 @@ def main(argv: list[str] | None = None) -> int:
                     if args.command == "strava-sync":
                         output = sync_strava(client, store, lock=nullcontext, **kwargs)
                     else:
-                        output = list_strava_activities(client, lock=nullcontext, **kwargs)
+                        output = list_strava_activities(
+                            client, lock=nullcontext, total_limit=args.limit, **kwargs
+                        )
                 elif args.command == "strava-activity":
                     output = get_strava_activity(client, args.activity_id, lock=nullcontext)
                 else:
                     output = get_strava_streams(
                         client, args.activity_id, tuple(args.keys.split(",")), lock=nullcontext
                     )
-        except (StravaCommandError, StravaError, ProcessLocked, ValueError) as exc:
+        except (StravaCommandError, StravaError, ProcessLocked, ValueError, OverflowError) as exc:
             print(f"Strava query failed: {exc}", file=sys.stderr)
             return 1
         print(json.dumps(output, sort_keys=True))

@@ -192,7 +192,10 @@ coaching import-fit /private/path/activity.fit
 coaching review-fit SHA256
 coaching totals
 coaching strava authorize
-coaching strava activities --start YYYY-MM-DD --end YYYY-MM-DD
+coaching strava activities                        # latest 10
+coaching strava activities --start 2025-01-01 --limit 5
+coaching strava activities --end 2025-03-31 --limit 5
+coaching strava activities --start 2025-01-01 --end 2025-03-31
 coaching strava activity ACTIVITY_ID
 coaching strava streams ACTIVITY_ID --keys time,distance,heartrate
 coaching strava sync --start YYYY-MM-DD --end YYYY-MM-DD
@@ -207,11 +210,16 @@ coaching check-private-artifacts
 ```
 
 Provider commands use `coaching <provider> <action>`; scheduling controls use
-`coaching sync <action>`. The earlier flat spellings remain compatibility aliases,
+`coaching sync <action>`. The earlier flat spellings remain hidden compatibility aliases (omitted from
+help and invalid-command choice lists),
 including the selected-activity COROS workflow. New COROS activity/laps/FIT commands
 require an exact ID and sport code already returned by history. Selection and
 execution hold one writer lock. `coros sync` currently performs the same bounded,
 persisted history acquisition as `coros activities`; it does not download FITs.
+Strava activity queries take either, both, or neither UTC date bound (inclusive).
+`--limit` caps the total results (1–50, default 10), even with `--pages` greater
+than 1. Queries have no 31-day cutoff. Explicit `strava sync` requires both dates,
+allows at most 31 days, and defaults to 20 activities per page and one page.
 Strava query output may contain private health/location data; do not share it
 publicly. See [acquisition progress](docs/acquisition-progress.md) for bounds and
 remaining limitations.

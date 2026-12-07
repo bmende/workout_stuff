@@ -39,6 +39,18 @@ def _epoch(value: int | datetime | None, name: str) -> int | None:
     raise StravaCommandError(f"{name} must be an epoch second or UTC datetime")
 
 
+def _query_bounds(
+    after: int | datetime | None, before: int | datetime | None
+) -> tuple[int | None, int | None]:
+    after_epoch = _epoch(after, "after")
+    before_epoch = _epoch(before, "before")
+    if any(bound is not None and bound < 0 for bound in (after_epoch, before_epoch)):
+        raise StravaCommandError("date bounds must be non-negative")
+    if after_epoch is not None and before_epoch is not None and after_epoch >= before_epoch:
+        raise StravaCommandError("after must be earlier than before")
+    return after_epoch, before_epoch
+
+
 def _window(after: int | datetime | None, before: int | datetime | None) -> tuple[int, int]:
     before_epoch = _epoch(before, "before")
     after_epoch = _epoch(after, "after")
@@ -82,30 +94,39 @@ def _provenance(kind: str, activity_id: str | None = None) -> dict[str, Any]:
 def _list_unlocked(
     client: StravaClient,
     *,
-    after: int | datetime | None,
-    before: int | datetime | None,
+    after: int | None,
+    before: int | None,
     per_page: int,
     max_pages: int,
+    total_limit: int | None = None,
 ) -> dict[str, Any]:
+    if total_limit is not None and not 1 <= total_limit <= MAX_PER_PAGE:
+        raise StravaCommandError(f"limit must be between 1 and {MAX_PER_PAGE}")
     if not 1 <= per_page <= MAX_PER_PAGE:
         raise StravaCommandError(f"per_page must be between 1 and {MAX_PER_PAGE}")
     if not 1 <= max_pages <= MAX_PAGES:
         raise StravaCommandError(f"max_pages must be between 1 and {MAX_PAGES}")
-    after_epoch, before_epoch = _window(after, before)
+    if total_limit is not None:
+        per_page = min(per_page, total_limit)
+        # Keep the page size fixed so the final page uses the right offset.
+        max_pages = min(max_pages, (total_limit + per_page - 1) // per_page)
+    item_limit = per_page * max_pages
+    if total_limit is not None:
+        item_limit = min(item_limit, total_limit)
     activities = client.list_activities(
-        after=after_epoch, before=before_epoch, per_page=per_page, max_pages=max_pages
+        after=after, before=before, per_page=per_page, max_pages=max_pages
     )
     if not all(isinstance(activity, dict) for activity in activities):
         raise StravaError("Strava activities response contains a non-object")
-    # A full last page does not prove that the requested window was exhausted.
-    truncated = len(activities) >= per_page * max_pages
+    # A full final page may hide more results; slicing definitely hides some.
+    truncated = len(activities) >= per_page * max_pages or len(activities) > item_limit
     return {
-        "activities": activities,
+        "activities": activities if total_limit is None else activities[:item_limit],
         "provenance": {
             **_provenance("/athlete/activities"),
-            "date_window": {"after": after_epoch, "before": before_epoch},
+            "date_window": {"after": after, "before": before},
             "page_limit": max_pages,
-            "item_limit": per_page * max_pages,
+            "item_limit": item_limit,
             "truncated": truncated,
         },
     }
@@ -118,12 +139,19 @@ def list_strava_activities(
     before: int | datetime | None = None,
     per_page: int = 20,
     max_pages: int = 1,
+    total_limit: int | None = None,
     lock: Callable[[], Any] | None = None,
 ) -> dict[str, Any]:
-    """Fetch a finite date window without retaining private provider payloads."""
+    """Fetch a capped list with optional date bounds, without retaining provider payloads."""
+    after_epoch, before_epoch = _query_bounds(after, before)
     with _require_lock(lock)():
         return _list_unlocked(
-            client, after=after, before=before, per_page=per_page, max_pages=max_pages
+            client,
+            after=after_epoch,
+            before=before_epoch,
+            per_page=per_page,
+            max_pages=max_pages,
+            total_limit=total_limit,
         )
 
 
@@ -211,8 +239,9 @@ def sync_strava(
     """
     persisted = 0
     with _require_lock(lock)():
+        after_epoch, before_epoch = _window(after, before)
         listing = _list_unlocked(
-            client, after=after, before=before, per_page=per_page, max_pages=max_pages
+            client, after=after_epoch, before=before_epoch, per_page=per_page, max_pages=max_pages
         )
         activities = listing["activities"]
         latest: int | None = None

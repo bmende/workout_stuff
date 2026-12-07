@@ -2,7 +2,10 @@
 
 ## Available commands
 
-- `coaching strava activities --start YYYY-MM-DD --end YYYY-MM-DD --limit 20 --pages 1`
+- `coaching strava activities` (latest 10)
+- `coaching strava activities --start 2025-01-01 --limit 5`
+- `coaching strava activities --end 2025-03-31 --limit 5`
+- `coaching strava activities --start 2025-01-01 --end 2025-03-31`
 - `coaching strava activity ACTIVITY_ID`
 - `coaching strava streams ACTIVITY_ID --keys time,distance,heartrate,watts`
 - `coaching strava sync --start YYYY-MM-DD --end YYYY-MM-DD --limit 20 --pages 1`
@@ -17,9 +20,21 @@ step is required. Scheduling controls are `coaching sync status|enable|disable|r
 `enable` and `disable` additionally require a provider name.
 
 Strava queries return private activity data to stdout; redirect only to protected
-storage and do not paste output publicly. Explicit sync persists summaries. Dates
-are inclusive; Strava date boundaries are UTC. Windows are bounded to 31 days.
-Queries can rotate credentials, so they use the same exclusive writer lock as sync.
+storage and do not paste output publicly. Activity queries accept independently
+optional start and end dates, with no 31-day cutoff. `--limit` caps total results
+(1–50, default 10); `--pages` is a request cap (1–5, default 1), not a multiplier.
+The same rules apply to the flat `coaching strava-activities` command. Query
+provenance reports unset bounds as `null` and flags results as truncated if the
+cap may have left matches out.
+
+Explicit `strava sync` persists summaries and requires both dates within a
+31-day window. Its `--limit` remains a per-page size (default 20), with one page
+by default. Dates select UTC calendar-day bounds: start is passed at midnight
+and end as the following midnight. Exact start-midnight inclusion depends on the
+provider's `after` semantics and has not been verified. Pagination assumes a short
+provider page is terminal; unusual short nonterminal pages could leave matches
+unreported. Queries can rotate credentials, so they use the same exclusive writer
+lock as sync.
 
 COROS history preserves raw responses privately and upserts source records without
 automatic cross-provider linking. Detail and laps require an exact previously

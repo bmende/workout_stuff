@@ -79,7 +79,10 @@ def test_list_is_finite_json_ready_locked_and_does_not_persist():
     ("kwargs", "message"),
     [
         ({"after": 1, "before": 1}, "after must be earlier"),
-        ({"after": 0, "before": 31 * 24 * 60 * 60 + 1}, "date window"),
+        ({"after": -1}, "non-negative"),
+        ({"before": -1}, "non-negative"),
+        ({"total_limit": 0}, "limit"),
+        ({"total_limit": 51}, "limit"),
         ({"after": 1, "before": 2, "per_page": 51}, "per_page"),
         ({"after": 1, "before": 2, "max_pages": 6}, "max_pages"),
     ],
@@ -87,6 +90,32 @@ def test_list_is_finite_json_ready_locked_and_does_not_persist():
 def test_list_rejects_unbounded_or_invalid_requests(kwargs, message):
     with pytest.raises(StravaCommandError, match=message):
         list_strava_activities(FakeClient(), lock=lambda: recording_lock([]), **kwargs)
+
+
+@pytest.mark.parametrize(
+    ("available", "max_pages", "expected_pages", "expected_limit", "truncated"),
+    [(12, 5, 2, 5, True), (7, 5, 2, 5, True), (5, 5, 2, 5, False), (12, 1, 1, 4, True)],
+)
+def test_total_limit_across_fixed_size_pages(
+    tmp_path, monkeypatch, available, max_pages, expected_pages, expected_limit, truncated
+):
+    calls = []
+
+    def get(self, endpoint, params):
+        calls.append(params.copy())
+        start = (params["page"] - 1) * params["per_page"]
+        return [{"id": n} for n in range(start, min(available, start + params["per_page"]))]
+
+    monkeypatch.setattr(StravaClient, "_get", get)
+    client = StravaClient("synthetic-id", "synthetic-secret", TokenStore(tmp_path / "tokens.json"))
+    result = list_strava_activities(
+        client, per_page=4, max_pages=max_pages, total_limit=5, lock=lock_for([])
+    )
+    assert calls == [{"per_page": 4, "page": n} for n in range(1, expected_pages + 1)]
+    assert result["activities"] == [{"id": n} for n in range(expected_limit)]
+    assert result["provenance"]["page_limit"] == expected_pages
+    assert result["provenance"]["item_limit"] == expected_limit
+    assert result["provenance"]["truncated"] is truncated
 
 
 def test_every_query_requires_lock_and_describes_absent_fields_and_units():
