@@ -38,10 +38,11 @@ UTC and values use SI units internally.
 Before every commit run:
 
 ```bash
-coaching check-private-artifacts
+python -m coaching.check_private_artifacts
 ```
 
-It rejects candidate Git paths for the private handoff, raw activity files,
+The equivalent CLI command is `coaching check-private-artifacts`. It rejects
+candidate Git paths for the private handoff, raw activity files,
 databases, exports, credentials, and tokens. It checks Git's candidate path
 list, including forced-added ignored files. It prints paths only. A non-Git
 directory is reported as a failure because no tracking check is possible.
@@ -88,11 +89,35 @@ The command requests only `read` and `activity:read_all`; it validates a
 single-use callback state and granted scopes, then atomically stores the returned
 tokens. Do not enter a Strava or COROS account password in this application.
 
-COROS documents OAuth through its MCP endpoint (`https://mcp.coros.com/mcp`) but
-does not publish standalone authorization/token endpoints. Run `coaching
-coros-connect` for the current boundary; it does not invent an endpoint or make
-a network request. A compatible MCP OAuth client must complete COROS's documented
-connection flow before COROS commands can be activated.
+COROS uses OAuth through its documented MCP endpoint
+(`https://mcp.coros.com/mcp`); authorization and token endpoints must come from
+provider metadata, not guessed URL paths. Install the optional SDK with
+`python -m pip install -e '.[coros]'`. This integration pins the MIT-licensed
+Python `mcp` SDK to **1.30.0**, verified against its
+[release metadata](https://pypi.org/project/mcp/1.30.0/) and
+[release-tagged OAuth implementation](https://github.com/modelcontextprotocol/python-sdk/blob/v1.30.0/src/mcp/client/auth/oauth2.py).
+
+Authorize and discover schemas explicitly:
+
+```bash
+coaching coros-authorize             # opens browser consent; does not fetch activities
+coaching coros-authorize --print-url # prints consent URL instead
+coaching coros-tools                 # stored authorization only; never opens a browser
+```
+
+Tokens, registration information and full tool schemas remain in the private data
+directory. Terminal output contains a reduced tool inventory. `coros-connect`
+remains offline guidance. Select a documented regional endpoint explicitly with
+`--endpoint` if needed; redirects and arbitrary endpoints are not accepted.
+The `coros_allowed_hosts` setting does not expand this endpoint allowlist.
+
+**Live connection is unverified.** Provider registration, scope names or callback
+requirements may differ; unsupported metadata fails closed rather than guessing.
+The adapter currently accepts only an unambiguous advertised `read`, `mcp:read`
+or `mcp` scope and COROS-hosted OAuth metadata. It does not support arbitrary
+third-party identity providers. No COROS account has been authorized by the
+automated tests. History queries, FIT acquisition, Wahoo visibility and scheduled
+COROS sync still require later implementation and explicit live verification.
 
 ## Current commands
 

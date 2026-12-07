@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import gzip
 import hashlib
-import shutil
+import os
+import stat
+import tempfile
 from collections import defaultdict
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -29,42 +33,92 @@ def file_hash(path: Path) -> str:
     return digest.hexdigest()
 
 
-def import_fit(source: Path, raw_dir: Path) -> tuple[str, Path]:
-    """Validate and content-address an explicit local FIT/FIT.GZ import."""
-    if not source.is_file() or source.stat().st_size > MAX_FIT_BYTES:
-        raise FitImportError("FIT file is missing or exceeds byte limit")
-    raw_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    compressed = source.suffix.lower() == ".gz"
-    temporary = raw_dir / (source.stem + ".decoded.tmp")
-    candidate = source
+@contextmanager
+def _decoder_path(source: Path, raw_dir: Path) -> Iterator[Path]:
+    """Yield a FIT path, bounded and private when ``source`` is compressed."""
+    if source.suffix.lower() != ".gz":
+        yield source
+        return
+
+    temporary_name: str | None = None
     try:
-        if compressed:
+        with tempfile.NamedTemporaryFile(
+            dir=raw_dir, prefix=f".{source.stem}.", suffix=".decoded.tmp", delete=False
+        ) as out:
+            temporary_name = out.name
+            if stat.S_IMODE(os.fstat(out.fileno()).st_mode) != 0o600:
+                raise FitImportError("temporary FIT file is not private")
             total = 0
-            with gzip.open(source, "rb") as inp, temporary.open("wb") as out:
+            with gzip.open(source, "rb") as inp:
                 while chunk := inp.read(1024 * 1024):
                     total += len(chunk)
                     if total > MAX_FIT_BYTES:
                         raise FitImportError("decompressed FIT exceeds byte limit")
                     out.write(chunk)
-            candidate = temporary
-        with fitdecode.FitReader(candidate) as reader:
-            next(iter(reader), None)
+        Path(temporary_name).chmod(0o600)
+        yield Path(temporary_name)
+    finally:
+        if temporary_name is not None:
+            Path(temporary_name).unlink(missing_ok=True)
+
+
+def import_fit(source: Path, raw_dir: Path) -> tuple[str, Path]:
+    """Validate and content-address an explicit local FIT/FIT.GZ import."""
+    try:
+        source_size = source.stat().st_size
+    except OSError as exc:
+        raise FitImportError("FIT file is missing or exceeds byte limit") from exc
+    if not source.is_file() or source_size > MAX_FIT_BYTES:
+        raise FitImportError("FIT file is missing or exceeds byte limit")
+    raw_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        raw_info = raw_dir.lstat()
+    except OSError as exc:
+        raise FitImportError("FIT storage directory is unavailable") from exc
+    uid = getattr(os, "getuid", lambda: raw_info.st_uid)()
+    if (
+        stat.S_ISLNK(raw_info.st_mode)
+        or not stat.S_ISDIR(raw_info.st_mode)
+        or raw_info.st_uid != uid
+        or raw_info.st_mode & 0o077
+    ):
+        raise FitImportError("FIT storage directory is not private")
+    compressed = source.suffix.lower() == ".gz"
+    try:
+        with _decoder_path(source, raw_dir) as candidate:
+            with fitdecode.FitReader(candidate) as reader:
+                next(iter(reader), None)
     except (OSError, EOFError) as exc:
         raise FitImportError("FIT.GZ file is unreadable") from exc
     except FitImportError:
         raise
     except Exception as exc:
         raise FitImportError("file is not a readable FIT file") from exc
-    finally:
-        if compressed:
-            temporary.unlink(missing_ok=True)
 
     digest = file_hash(source)
     suffix = ".fit.gz" if compressed else ".fit"
     stored = raw_dir / f"{digest}{suffix}"
     if not stored.exists():
-        shutil.copyfile(source, stored)
-        stored.chmod(0o600)
+        temporary_name: str | None = None
+        try:
+            fd, temporary_name = tempfile.mkstemp(
+                dir=raw_dir, prefix=f".{digest}.", suffix=".raw.tmp"
+            )
+            os.fchmod(fd, 0o600)
+            with source.open("rb") as source_handle, os.fdopen(fd, "wb") as temporary:
+                fd = -1
+                while chunk := source_handle.read(1024 * 1024):
+                    temporary.write(chunk)
+                temporary.flush()
+                os.fsync(temporary.fileno())
+            os.replace(temporary_name, stored)
+            temporary_name = None
+        finally:
+            if temporary_name is not None:
+                try:
+                    os.unlink(temporary_name)
+                except FileNotFoundError:
+                    pass
     return digest, stored
 
 
@@ -120,16 +174,20 @@ def review_records(
 def review_fit(path: Path, activity_id: str) -> Review:
     records: list[dict[str, Any]] = []
     laps: list[dict[str, Any]] = []
+    raw_dir = path.parent
     try:
-        with fitdecode.FitReader(path) as reader:
-            for frame in reader:
-                if not isinstance(frame, fitdecode.records.FitDataMessage):
-                    continue
-                values = {field.name: field.value for field in frame.fields}
-                if frame.name == "record":
-                    records.append(values)
-                elif frame.name == "lap":
-                    laps.append(values)
+        with _decoder_path(path, raw_dir) as candidate:
+            with fitdecode.FitReader(candidate) as reader:
+                for frame in reader:
+                    if not isinstance(frame, fitdecode.records.FitDataMessage):
+                        continue
+                    values = {field.name: field.value for field in frame.fields}
+                    if frame.name == "record":
+                        records.append(values)
+                    elif frame.name == "lap":
+                        laps.append(values)
+    except FitImportError:
+        raise
     except Exception as exc:
         raise FitImportError("FIT parser failed during review") from exc
     return review_records(records, laps, activity_id)

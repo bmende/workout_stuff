@@ -13,7 +13,7 @@ from pathlib import Path
 from .authorization import AuthorizationError, authorize_strava
 from .config import ConfigurationError, Settings, configure_strava_credentials
 from .fit import import_fit, review_fit
-from .locks import exclusive_lock
+from .locks import ProcessLocked, exclusive_lock
 from .oauth import TokenStore
 from .privacy import main as check_private_artifacts
 from .storage import Store
@@ -52,6 +52,21 @@ def parser() -> argparse.ArgumentParser:
         help="prompt for missing Strava application client credentials before authorization",
     )
     sub.add_parser("coros-connect", help="show documented COROS MCP connection guidance")
+    coros_authorize = sub.add_parser(
+        "coros-authorize", help="authorize COROS interactively and discover MCP tools"
+    )
+    coros_authorize.add_argument(
+        "--print-url", action="store_true", help="print consent URL instead of opening a browser"
+    )
+    coros_tools = sub.add_parser(
+        "coros-tools", help="discover COROS tool schemas using stored authorization only"
+    )
+    for command in (coros_authorize, coros_tools):
+        command.add_argument(
+            "--endpoint",
+            default="https://mcp.coros.com/mcp",
+            help="documented COROS MCP endpoint (regional endpoints must be selected explicitly)",
+        )
     sub.add_parser("check-private-artifacts", help="fail on private Git candidate paths")
     return result
 
@@ -117,16 +132,34 @@ def main(argv: list[str] | None = None) -> int:
                 return 2
         try:
             opener = (lambda url: False) if args.print_url else webbrowser.open
-            result = authorize_strava(
-                client_id=settings.strava_client_id,
-                client_secret=settings.strava_client_secret,
-                tokens=TokenStore(settings.token_path),
-                open_browser=opener,
-            )
-        except AuthorizationError as exc:
+            with exclusive_lock(settings.data_dir / ".writer.lock"):
+                result = authorize_strava(
+                    client_id=settings.strava_client_id,
+                    client_secret=settings.strava_client_secret,
+                    tokens=TokenStore(settings.token_path),
+                    open_browser=opener,
+                )
+        except (AuthorizationError, ProcessLocked) as exc:
             print(f"Strava authorization failed: {exc}", file=sys.stderr)
             return 1
         print(json.dumps({"provider": result.provider, "granted_scopes": result.granted_scopes}))
+        return 0
+    if args.command in {"coros-authorize", "coros-tools"}:
+        from .coros_connection import CorosConnectionError, discover_coros
+        from .oauth import OAuthError
+
+        try:
+            with exclusive_lock(settings.data_dir / ".writer.lock"):
+                inventory = discover_coros(
+                    settings.data_dir,
+                    interactive=args.command == "coros-authorize",
+                    endpoint=args.endpoint,
+                    print_url=getattr(args, "print_url", False),
+                )
+        except (CorosConnectionError, OAuthError, ProcessLocked) as exc:
+            print(f"COROS connection failed: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps(inventory, sort_keys=True))
         return 0
     if args.command == "coros-connect":
         print(
@@ -134,10 +167,11 @@ def main(argv: list[str] | None = None) -> int:
                 {
                     "provider": "coros",
                     "mcp_endpoint": "https://mcp.coros.com/mcp",
-                    "status": "manual_oauth_client_setup_required",
+                    "status": "not_connected_by_this_command",
                     "detail": (
-                        "COROS documents OAuth through MCP but does not publish standalone "
-                        "authorization or token endpoints."
+                        "Use coros-authorize for explicit OAuth and schema discovery; "
+                        "coros-tools never opens a consent browser. "
+                        "This guidance command does not contact COROS."
                     ),
                 },
                 sort_keys=True,

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import stat
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -11,12 +13,7 @@ from pathlib import Path
 
 SCHEMA_VERSION = 1
 
-_SCHEMA = """
-PRAGMA foreign_keys = ON;
-CREATE TABLE IF NOT EXISTS schema_migrations (
-    version INTEGER PRIMARY KEY,
-    applied_at TEXT NOT NULL
-);
+_MIGRATION_1 = """
 CREATE TABLE IF NOT EXISTS activities (
     id INTEGER PRIMARY KEY,
     sport_class TEXT NOT NULL DEFAULT 'unknown',
@@ -64,10 +61,47 @@ CREATE TABLE IF NOT EXISTS sync_attempts (
     enabled INTEGER NOT NULL DEFAULT 0
 );
 """
+_MIGRATIONS = {1: _MIGRATION_1}
 
 
 def utc_now() -> str:
     return datetime.now(UTC).isoformat()
+
+
+def _secure_database_path(path: Path) -> None:
+    """Ensure the database and its parent are private before SQLite can open them."""
+    parent = path.parent
+    try:
+        parent_info = parent.lstat()
+    except FileNotFoundError:
+        parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        parent_info = parent.lstat()
+    uid = getattr(os, "getuid", lambda: parent_info.st_uid)()
+    if (
+        stat.S_ISLNK(parent_info.st_mode)
+        or not stat.S_ISDIR(parent_info.st_mode)
+        or parent_info.st_uid != uid
+        or parent_info.st_mode & 0o077
+    ):
+        raise PermissionError(f"database directory is not private to its owner: {parent}")
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        flags = os.O_RDWR | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        try:
+            fd = os.open(path, flags, 0o600)
+        except FileExistsError:
+            info = path.lstat()
+        else:
+            os.close(fd)
+            return
+    if not stat.S_ISREG(info.st_mode):
+        raise PermissionError(f"database path is not a regular file: {path}")
+    uid = getattr(os, "getuid", lambda: info.st_uid)()
+    if info.st_uid != uid or info.st_mode & 0o077:
+        raise PermissionError(f"database file is not private to its owner: {path}")
 
 
 class Store:
@@ -75,22 +109,50 @@ class Store:
         self.path = path
 
     def migrate(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        newly_created = not self.path.exists()
+        _secure_database_path(self.path)
         with self.connection() as connection:
-            connection.executescript(_SCHEMA)
             connection.execute(
-                "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)",
-                (SCHEMA_VERSION, utc_now()),
+                """CREATE TABLE IF NOT EXISTS schema_migrations (
+                    version INTEGER PRIMARY KEY,
+                    applied_at TEXT NOT NULL
+                )"""
             )
-        if newly_created:
-            self.path.chmod(0o600)
+            applied = {
+                row[0] for row in connection.execute("SELECT version FROM schema_migrations")
+            }
+            for version in range(1, SCHEMA_VERSION + 1):
+                if version in applied:
+                    continue
+                statements = []
+                statement = []
+                for line in _MIGRATIONS[version].splitlines():
+                    statement.append(line)
+                    if sqlite3.complete_statement("\n".join(statement)):
+                        statements.append("\n".join(statement))
+                        statement = []
+                if statement:
+                    raise sqlite3.OperationalError("incomplete migration statement")
+                connection.execute("SAVEPOINT migration")
+                try:
+                    for sql in statements:
+                        connection.execute(sql)
+                    connection.execute(
+                        "INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)",
+                        (version, utc_now()),
+                    )
+                    connection.execute("RELEASE SAVEPOINT migration")
+                except BaseException:
+                    connection.execute("ROLLBACK TO SAVEPOINT migration")
+                    connection.execute("RELEASE SAVEPOINT migration")
+                    raise
 
     @contextmanager
     def connection(self) -> Iterator[sqlite3.Connection]:
+        _secure_database_path(self.path)
         connection = sqlite3.connect(self.path)
         try:
             connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA foreign_keys = ON")
             connection.execute("PRAGMA journal_mode=WAL")
             connection.execute("PRAGMA busy_timeout=5000")
             yield connection

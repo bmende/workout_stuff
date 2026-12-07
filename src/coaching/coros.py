@@ -15,13 +15,16 @@ class McpClient(Protocol):
     def call_tool(self, name: str, arguments: dict[str, Any]) -> Any: ...
 
 
-WRITE_WORDS = ("create", "update", "delete", "upload", "write", "send")
+# Discovery does not grant permission to invoke arbitrary server-advertised tools.
+READ_TOOLS = frozenset(
+    {"querySportRecords", "getActivityDetail", "queryActivityLapData", "queryCustomActivityLapData"}
+)
 
 
 @dataclass(frozen=True)
 class CorosActivity:
     label_id: str
-    sport_type: str
+    sport_type: int
     raw: dict[str, Any]
 
 
@@ -36,14 +39,21 @@ class CorosService:
         return tools
 
     def activities(self, tool_name: str, arguments: dict[str, Any]) -> list[CorosActivity]:
+        if tool_name not in READ_TOOLS:
+            raise CorosError("tool is not an approved activity read operation")
         response = self.client.call_tool(tool_name, arguments)
-        records = response.get("activities", response) if isinstance(response, dict) else response
+        records = response.get("activities") if isinstance(response, dict) else response
+        if not isinstance(records, list):
+            raise CorosError("unrecognized COROS activity response; schema review required")
         output = []
         for record in records:
+            if not isinstance(record, dict):
+                raise CorosError("invalid COROS activity record")
             label, sport = record.get("labelId"), record.get("sportType")
-            if label and sport:
-                output.append(CorosActivity(str(label), str(sport), record))
+            if label is None or label == "" or type(sport) is not int:
+                raise CorosError("COROS activity requires a labelId and integer sportType")
+            output.append(CorosActivity(str(label), sport, record))
         return output
 
-    def fit_arguments(self, activity: CorosActivity) -> dict[str, str]:
+    def fit_arguments(self, activity: CorosActivity) -> dict[str, str | int]:
         return {"labelId": activity.label_id, "sportType": activity.sport_type}

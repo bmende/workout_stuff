@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 import secrets
+import stat
+import tempfile
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -60,28 +62,100 @@ class OAuthStateStore:
 
 
 class TokenStore:
-    """Atomic owner-only JSON token persistence. Never log return values."""
+    """Atomic owner-only JSON token persistence. Never log return values.
+
+    Callers performing multiple related writes should hold the shared
+    ``coaching.locks.exclusive_lock`` around the sequence.
+    """
+
+    _FILE_MODE = 0o600
+    _DIRECTORY_MODE = 0o700
 
     def __init__(self, path: Path):
         self.path = path
 
+    @staticmethod
+    def _validate_file(path: Path) -> None:
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            raise
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise PermissionError(f"insecure token file: {path}")
+
+    def _validate_parent(self) -> None:
+        try:
+            info = self.path.parent.lstat()
+        except FileNotFoundError:
+            return
+        if (
+            stat.S_ISLNK(info.st_mode)
+            or not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_mode & 0o077
+        ):
+            raise PermissionError(f"insecure token directory: {self.path.parent}")
+
     def save(self, provider: str, token: dict) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=self._DIRECTORY_MODE)
+        self._validate_parent()
+        if os.path.lexists(self.path):
+            self._validate_file(self.path)
         old = self.load_all()
         old[provider] = token
-        temporary = self.path.with_suffix(".tmp")
-        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(old, f, sort_keys=True)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(temporary, self.path)
-        self.path.chmod(0o600)
+        temporary_name: str | None = None
+        try:
+            fd, temporary_name = tempfile.mkstemp(
+                prefix=f".{self.path.name}.", dir=self.path.parent, text=True
+            )
+            os.fchmod(fd, self._FILE_MODE)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(old, handle, sort_keys=True)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary_name, self.path)
+            temporary_name = None
+            directory_fd = os.open(self.path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+        finally:
+            if temporary_name is not None:
+                try:
+                    os.unlink(temporary_name)
+                except FileNotFoundError:
+                    pass
 
     def load_all(self) -> dict:
-        if not self.path.exists():
+        try:
+            self._validate_parent()
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(self.path, flags)
+        except FileNotFoundError:
             return {}
-        return json.loads(self.path.read_text(encoding="utf-8"))
+        except OSError as exc:
+            if exc.errno == getattr(os, "ELOOP", 40):
+                raise PermissionError(f"insecure token file: {self.path}") from exc
+            raise
+        try:
+            info = os.fstat(fd)
+            uid = os.getuid()
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_mode & 0o077:
+                raise PermissionError(f"insecure token file: {self.path}")
+            with os.fdopen(fd, encoding="utf-8") as handle:
+                fd = None
+                value = json.load(handle)
+        except PermissionError:
+            raise
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError("token file is unreadable or corrupt") from exc
+        finally:
+            if fd is not None:
+                os.close(fd)
+        if not isinstance(value, dict):
+            raise ValueError("token file is unreadable or corrupt")
+        return value
 
     def get(self, provider: str) -> dict | None:
         return self.load_all().get(provider)
