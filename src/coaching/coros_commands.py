@@ -38,6 +38,10 @@ class CorosCommandError(RuntimeError):
     """A non-sensitive command error suitable for a CLI caller."""
 
 
+class CorosFitQuotaExceeded(CorosCommandError):
+    """The shared FIT quota rejected work before a provider request."""
+
+
 def _schema_path(data_dir: Path) -> Path:
     return data_dir / "raw" / "coros-mcp-tools.json"
 
@@ -326,7 +330,7 @@ class CorosCommands:
             if now - int(quota.get("started_at", now)) >= _FIT_QUOTA_SECONDS:
                 quota = {"started_at": now, "attempts": 0}
             if int(quota.get("attempts", 0)) >= _MAX_FIT_ATTEMPTS:
-                raise CorosCommandError("COROS FIT attempt quota reached; retry after 24 hours")
+                raise CorosFitQuotaExceeded("COROS FIT attempt quota reached; retry after 24 hours")
             quota["attempts"] = int(quota.get("attempts", 0)) + 1
             self.store.set_state("coros:fit_quota", quota)
             self.store.set_state(status_key, {"status": "requested", "attempt": quota["attempts"]})

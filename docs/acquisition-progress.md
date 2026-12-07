@@ -37,6 +37,16 @@ COROS history used JSON-encoded display text with explicit LabelId/SportType pai
 the parser accepts those fields conservatively and retains the source response.
 Strava streams used keyed objects, now normalized without discarding metadata.
 
+## Scheduled FIT acquisition checkpoint
+
+The disabled-by-default COROS job now includes a direct FIT queue with per-item
+retry state. Offline validation: 125 tests passed, two skipped; Ruff, whitespace
+and repository privacy checks passed. Tests exercise the real command/quota/import
+path using synthetic MCP responses, restart deduplication, exact-byte preservation,
+and two activity identities sharing one content-addressed original. Quota rejection
+is distinguished from activity failure and restores the scheduled reservation even
+when scheduler and quota clocks differ. No live scheduler invocation was performed.
+
 ## Remaining work and known limitations
 
 - `coaching coros fetch-fit LABEL_ID --sport-type SPORT_TYPE` requests one known activity using direct delivery;
@@ -44,13 +54,18 @@ Strava streams used keyed objects, now normalized without discarding metadata.
   Only a standard embedded binary resource or an explicit structured downloadUrl
   is accepted. Other formats and unverified hosts fail closed. A first live run-FIT
   attempt failed with an internal type error before a usable response was retained;
-  it counts against the authorized live attempt budget. No live FIT is stored or
-  claimed verified. A ride FIT has not been requested.
+  it counted against the original authorized live attempt budget. The user later
+  explicitly permitted further purposeful attempts. A subsequent native-run FIT
+  and a cycling FIT both downloaded and decoded successfully; exact bytes and
+  response provenance are private. Wahoo origin and cross-provider identity/fidelity
+  are not yet verified and no source links were created.
 - `sync run-due` now constructs bounded summary jobs for authorized providers.
   It performs no network requests unless the provider is explicitly enabled and due.
   Each job covers at most seven days and 20 summaries; failures are independent.
-  COROS scheduled FIT acquisition is not configured pending manual FIT proof.
-  No scheduler was enabled or installed.
+  COROS also has a direct-delivery FIT queue for known run/cycling types, limited
+  to two attempts per run, five scheduled attempts per activity, durable backoff,
+  and the shared 50-attempt/24h quota. Downloaded pairs are skipped. No scheduler
+  was enabled or installed; scheduled acquisition is tested with synthetic providers.
 - The scheduler core persists exponential retry/checkpoint state and serializes
   callbacks; injected-job tests do not prove actual provider acquisition.
 - Strava quota headers stop further calls on exhaustion, but 429 Retry-After

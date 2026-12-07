@@ -191,8 +191,17 @@ coaching sync run-due
 ```
 
 Authorized providers now have bounded seven-day summary jobs. An enabled provider
-without credentials reports `not_configured`. COROS FIT downloads are not yet part
-of scheduled jobs. Jobs share the manual writer lock and persist retry/due state.
+without credentials reports `not_configured`. COROS jobs also attempt at most two
+missing FITs per run, using direct delivery only, for known running/cycling sport
+codes (100–103 and 200) in that history window. Downloaded activity pairs are
+skipped; matching a local file does not imply an activity link. Per-activity retry
+reservations survive interruption, back off from five minutes to one hour, and
+stop after five scheduled attempts. Exhausted activities require explicit manual
+acquisition; manual success is recognized by later jobs. The shared 50-attempt/24h
+COROS quota defers further work without consuming per-item attempts. One failed
+FIT does not prevent another eligible activity from being attempted. History is
+bounded to 20 records; this is not a complete historical backfill or edit tracker.
+Jobs share the manual writer lock and persist retry/due state.
 No external scheduler is installed by these commands. A periodic local invocation
 could use an OS scheduler to run `/absolute/path/to/.venv/bin/coaching sync run-due`;
 leave it unconfigured until manual acquisition and backups are verified.
