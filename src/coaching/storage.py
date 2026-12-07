@@ -11,7 +11,17 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
-SCHEMA_VERSION = 1
+from .acquisition_storage import (
+    MIGRATION_2,
+    SUMMARY_VERSION,
+    AcquisitionResult,
+    acquisition_write,
+    backfill_legacy,
+    projected_evidence,
+    record_component,
+)
+
+SCHEMA_VERSION = 2
 INVENTORY_DEFAULT_LIMIT = 20
 INVENTORY_MAX_LIMIT = 100
 _MAX_SQLITE_INTEGER = (1 << 63) - 1
@@ -64,7 +74,7 @@ CREATE TABLE IF NOT EXISTS sync_attempts (
     enabled INTEGER NOT NULL DEFAULT 0
 );
 """
-_MIGRATIONS = {1: _MIGRATION_1}
+_MIGRATIONS = {1: _MIGRATION_1, 2: MIGRATION_2}
 
 
 def utc_now() -> str:
@@ -139,6 +149,8 @@ class Store:
                 try:
                     for sql in statements:
                         connection.execute(sql)
+                    if version == 2:
+                        backfill_legacy(connection)
                     connection.execute(
                         "INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)",
                         (version, utc_now()),
@@ -156,6 +168,7 @@ class Store:
         try:
             connection.row_factory = sqlite3.Row
             connection.execute("PRAGMA foreign_keys = ON")
+            connection.execute("PRAGMA recursive_triggers = ON")
             connection.execute("PRAGMA journal_mode=WAL")
             connection.execute("PRAGMA busy_timeout=5000")
             yield connection
@@ -175,34 +188,83 @@ class Store:
         sport: str | None = None,
         started_at_utc: str | None = None,
         distance_m: float | None = None,
+        connection: sqlite3.Connection | None = None,
     ) -> int:
-        """Idempotently persist a source record without guessing a cross-source link."""
-        with self.connection() as db:
+        """Record summary history and maintain the legacy source projection.
+
+        Conflicting COROS observations are stored but do not replace the projection.
+        When supplied, the Store connection is committed or rolled back by the caller.
+        """
+        if connection is None:
+            with self.connection() as db:
+                return self.upsert_source(
+                    provider, external_id, payload, sport=sport, started_at_utc=started_at_utc,
+                    distance_m=distance_m, connection=db,
+                )
+        db = connection
+        external_id = str(external_id)
+        raw_json, fetched_at = json.dumps(payload, sort_keys=True), utc_now()
+        with acquisition_write(db):
             db.execute(
-                """INSERT INTO source_records(
-                    provider, external_id, sport, started_at_utc, distance_m, raw_json, fetched_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(provider, external_id) DO UPDATE SET
-                    sport=excluded.sport,
-                    started_at_utc=excluded.started_at_utc,
-                    distance_m=excluded.distance_m,
-                    raw_json=excluded.raw_json,
-                    fetched_at=excluded.fetched_at""",
-                (
-                    provider,
-                    str(external_id),
-                    sport,
-                    started_at_utc,
-                    distance_m,
-                    json.dumps(payload, sort_keys=True),
-                    utc_now(),
-                ),
+                """INSERT INTO source_records(provider, external_id, raw_json, fetched_at)
+                   VALUES (?, ?, '{}', ?) ON CONFLICT(provider, external_id) DO NOTHING""",
+                (provider, external_id, fetched_at),
             )
-            row = db.execute(
+            source_id = db.execute(
                 "SELECT id FROM source_records WHERE provider=? AND external_id=?",
-                (provider, str(external_id)),
-            ).fetchone()
-            return int(row["id"])
+                (provider, external_id),
+            ).fetchone()[0]
+            result = record_component(
+                db, source_id, "summary", payload,
+                matching_inputs=projected_evidence(sport, started_at_utc, distance_m),
+                fetched_at=fetched_at, parser_version=SUMMARY_VERSION,
+                normalizer_version=SUMMARY_VERSION, provenance={"origin": "upsert_source"},
+                _compatibility_summary=True, _projected_sport=sport,
+            )
+            if result.status == "success":
+                db.execute(
+                    """UPDATE source_records SET sport=?, started_at_utc=?, distance_m=?,
+                           raw_json=?, fetched_at=? WHERE id=?""",
+                    (sport, started_at_utc, distance_m, raw_json, fetched_at, source_id),
+                )
+        return source_id
+
+    def record_acquisition(
+        self,
+        source_record_id: int,
+        component: str,
+        raw_payload: object,
+        *,
+        matching_inputs: dict,
+        parser_version: str,
+        normalizer_version: str,
+        provenance: dict | None = None,
+        fetched_at: str | None = None,
+        coros_identity: tuple[str, int] | None = None,
+        connection: sqlite3.Connection | None = None,
+    ) -> AcquisitionResult:
+        """Record validated JSON evidence and promote it unless identity is quarantined.
+
+        This does not update the compatibility projection in ``source_records``.
+        Only the first fetch time and provenance are retained for duplicate content.
+        Pass an open Store connection to include this write in a larger transaction.
+        """
+        if connection is None:
+            with self.connection() as db:
+                return self.record_acquisition(
+                    source_record_id, component, raw_payload, matching_inputs=matching_inputs,
+                    parser_version=parser_version, normalizer_version=normalizer_version,
+                    provenance=provenance, fetched_at=fetched_at, coros_identity=coros_identity,
+                    connection=db,
+                )
+        with acquisition_write(connection):
+            return record_component(
+                connection, source_record_id, component, raw_payload,
+                matching_inputs=matching_inputs, parser_version=parser_version,
+                normalizer_version=normalizer_version, provenance=provenance,
+                fetched_at=utc_now() if fetched_at is None else fetched_at,
+                coros_identity=coros_identity,
+            )
 
     def store_original_file(
         self,

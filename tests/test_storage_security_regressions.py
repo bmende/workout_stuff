@@ -34,10 +34,18 @@ def test_database_sidecars_private(tmp_path):
 def test_failing_migration_rolls_back_schema_and_version(tmp_path, monkeypatch):
     store = storage.Store(tmp_path / "coaching.sqlite3")
     store.migrate()
-    monkeypatch.setattr(storage, "SCHEMA_VERSION", 2)
+    with store.connection() as db:
+        schema_before = [tuple(row) for row in db.execute(
+            "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name"
+        )]
+        versions_before = [tuple(row) for row in db.execute(
+            "SELECT version, applied_at FROM schema_migrations ORDER BY version"
+        )]
+    next_version = storage.SCHEMA_VERSION + 1
+    monkeypatch.setattr(storage, "SCHEMA_VERSION", next_version)
     monkeypatch.setitem(
         storage._MIGRATIONS,
-        2,
+        next_version,
         "CREATE TABLE rollback_probe(id INTEGER);\nINSERT INTO missing_table VALUES (1);\n",
     )
     with pytest.raises(sqlite3.OperationalError):
@@ -46,7 +54,15 @@ def test_failing_migration_rolls_back_schema_and_version(tmp_path, monkeypatch):
         assert not db.execute(
             "SELECT name FROM sqlite_master WHERE name='rollback_probe'"
         ).fetchall()
-        assert not db.execute("SELECT version FROM schema_migrations WHERE version=2").fetchall()
+        assert not db.execute(
+            "SELECT version FROM schema_migrations WHERE version=?", (next_version,)
+        ).fetchall()
+        assert [tuple(row) for row in db.execute(
+            "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name"
+        )] == schema_before
+        assert [tuple(row) for row in db.execute(
+            "SELECT version, applied_at FROM schema_migrations ORDER BY version"
+        )] == versions_before
 
 
 def test_fit_decompression_failure_cleans_private_temp(tmp_path, monkeypatch):

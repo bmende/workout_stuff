@@ -1,7 +1,7 @@
 # Complete acquisition and reviewable activity matching
 
-Status: revised after two plan reviews; pending final review and implementation approval.
-This is a design document, not a claim that these features exist.
+Status: approved after final plan review; implementation in progress.
+This is the governing design for this slice, not a claim that these features exist.
 
 ## Goal and boundaries
 

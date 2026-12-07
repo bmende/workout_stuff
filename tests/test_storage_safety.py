@@ -1,12 +1,12 @@
 import gzip
 import hashlib
 import os
-import sqlite3
 import stat
 import struct
 
 import pytest
 
+import coaching.storage as storage
 from coaching.fit import import_fit, review_fit
 from coaching.storage import Store
 
@@ -68,22 +68,28 @@ def test_rejects_symlink_and_insecure_existing_database(tmp_path):
         Store(insecure).connection().__enter__()
 
 
-def test_version_one_migration_is_ordered_and_idempotent(tmp_path):
+def test_version_one_migration_is_ordered_and_idempotent(tmp_path, monkeypatch):
     path = tmp_path / "coaching.sqlite3"
-    path.touch(mode=0o600)
-    with sqlite3.connect(path) as db:
-        db.execute(
-            "CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)"
-        )
-        db.execute("CREATE TABLE activities(id INTEGER PRIMARY KEY)")
-        db.execute("INSERT INTO schema_migrations VALUES (1, 'old')")
-
     store = Store(path)
+    with monkeypatch.context() as legacy:
+        legacy.setattr(storage, "SCHEMA_VERSION", 1)
+        store.migrate()
+    with store.connection() as db:
+        db.execute("UPDATE schema_migrations SET applied_at='old' WHERE version=1")
+
     store.migrate()
     with store.connection() as db:
-        assert [row[0] for row in db.execute("SELECT version FROM schema_migrations")] == [1]
+        migrations = [tuple(row) for row in db.execute(
+            "SELECT version, applied_at FROM schema_migrations ORDER BY version"
+        )]
+        assert [row[0] for row in migrations] == list(range(1, storage.SCHEMA_VERSION + 1))
+        assert migrations[0] == (1, "old")
         assert db.execute("SELECT name FROM sqlite_master WHERE name='activities'").fetchone()
     store.migrate()
+    with store.connection() as db:
+        assert [tuple(row) for row in db.execute(
+            "SELECT version, applied_at FROM schema_migrations ORDER BY version"
+        )] == migrations
 
 
 def test_gz_fit_review_and_import_preserve_original_and_clean_temp(tmp_path):
