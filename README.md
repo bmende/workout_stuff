@@ -83,6 +83,12 @@ coaching strava-authorize --configure
 coaching strava-authorize --configure --print-url
 ```
 
+`--configure` reviews existing credentials before authorization: it shows the
+client ID and asks whether to keep it, then confirms whether to keep the saved
+secret without displaying it. Enter accepts the default of keeping each value;
+answer no to enter a replacement. Missing values are prompted for directly.
+The selected values are saved and used for that authorization attempt; later
+commands retain normal environment-over-file precedence.
 After initial setup, use `coaching strava-authorize` without `--configure`.
 
 The command requests only `read` and `activity:read_all`; it validates a
@@ -107,16 +113,25 @@ coaching coros-tools                 # stored authorization only; never opens a 
 
 Tokens, registration information and full tool schemas remain in the private data
 directory. Terminal output contains a reduced tool inventory. `coros-connect`
-remains offline guidance. Select a documented regional endpoint explicitly with
-`--endpoint` if needed; redirects and arbitrary endpoints are not accepted.
+remains offline guidance. The global endpoint may select a documented regional
+resource through its OAuth metadata; the app re-discovers metadata at that endpoint.
+You can also select a documented region with `--endpoint`. Arbitrary endpoints
+and HTTP redirects are not accepted.
 The `coros_allowed_hosts` setting does not expand this endpoint allowlist.
 
-**Live connection is unverified.** Provider registration, scope names or callback
-requirements may differ; unsupported metadata fails closed rather than guessing.
-The adapter currently accepts only an unambiguous advertised `read`, `mcp:read`
-or `mcp` scope and COROS-hosted OAuth metadata. It does not support arbitrary
-third-party identity providers. No COROS account has been authorized by the
-automated tests. History queries, FIT acquisition, Wahoo visibility and scheduled
+**Live authentication checkpoint:** user-run verification succeeded for Strava
+with `read` and `activity:read_all`, and for COROS authorization plus a subsequent
+`coros-tools` connection using stored credentials at the US regional endpoint.
+Activity queries, FIT retrieval and token refresh after expiry remain unverified.
+COROS browser authorization has a five-minute deadline. Provider requirements may
+vary; unsupported metadata fails closed rather than guessing.
+The adapter accepts an unambiguous advertised `read`, `mcp:read`, `mcp` or
+`mcp.tools` scope and COROS-hosted OAuth metadata. Public COROS metadata advertises
+`mcp.tools`; this is an MCP access grant, not a provider-enforced read-only scope.
+The application restricts this connection to discovery and never invokes tools.
+It does not support arbitrary
+third-party identity providers. Automated tests use synthetic credentials and
+injected transports; they do not access live accounts. History queries, FIT acquisition, Wahoo visibility and scheduled
 COROS sync still require later implementation and explicit live verification.
 
 ## Current commands

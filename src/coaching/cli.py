@@ -49,7 +49,7 @@ def parser() -> argparse.ArgumentParser:
     strava_authorize.add_argument(
         "--configure",
         action="store_true",
-        help="prompt for missing Strava application client credentials before authorization",
+        help="review and optionally replace Strava application credentials before authorization",
     )
     sub.add_parser("coros-connect", help="show documented COROS MCP connection guidance")
     coros_authorize = sub.add_parser(
@@ -69,6 +69,16 @@ def parser() -> argparse.ArgumentParser:
         )
     sub.add_parser("check-private-artifacts", help="fail on private Git candidate paths")
     return result
+
+
+def _confirm_keep(prompt: str) -> bool:
+    while True:
+        answer = input(prompt).strip().lower()
+        if answer in {"", "y", "yes"}:
+            return True
+        if answer in {"n", "no"}:
+            return False
+        print("Please answer yes or no.")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -100,7 +110,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
     if args.command == "strava-authorize":
-        if not settings.strava_client_id or not settings.strava_client_secret:
+        if args.configure or not settings.strava_client_id or not settings.strava_client_secret:
             if not args.configure:
                 print(
                     "Strava authorization requires a client ID and client secret. "
@@ -108,8 +118,18 @@ def main(argv: list[str] | None = None) -> int:
                     file=sys.stderr,
                 )
                 return 2
-            client_id = input("Strava application client ID: ").strip()
-            client_secret = getpass.getpass("Strava application client secret (hidden): ").strip()
+            client_id = settings.strava_client_id
+            client_secret = settings.strava_client_secret
+            if client_id:
+                print(f"Strava client ID: {client_id}")
+            if not client_id or not _confirm_keep("Keep this client ID? [Y/n] "):
+                client_id = input("Strava application client ID: ").strip()
+            if client_secret:
+                print("A client secret is saved.")
+            if not client_secret or not _confirm_keep("Keep the saved secret? [Y/n] "):
+                client_secret = getpass.getpass(
+                    "Strava application client secret (hidden): "
+                ).strip()
             try:
                 config_path = os.environ.get("COACHING_CONFIG_PATH")
                 secrets_path = os.environ.get("COACHING_SECRETS_PATH")
@@ -123,8 +143,8 @@ def main(argv: list[str] | None = None) -> int:
                 settings = type(settings)(
                     settings.data_dir,
                     loaded_settings.timezone,
-                    loaded_settings.strava_client_id,
-                    loaded_settings.strava_client_secret,
+                    client_id,
+                    client_secret,
                     loaded_settings.coros_allowed_hosts,
                 )
             except ConfigurationError as exc:

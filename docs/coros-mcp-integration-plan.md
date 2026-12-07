@@ -1,11 +1,15 @@
 # COROS MCP integration plan
 
-**Status:** staged implementation in progress; not connected to an account.
+**Status:** staged implementation in progress. User-run COROS authorization and
+subsequent tool discovery using stored credentials succeeded at the US regional
+endpoint. Activity/FIT access and refresh after expiry remain unverified.
 The optional SDK is pinned to `mcp==1.30.0`. Token-file hardening, private SQLite
 creation, migration rollback and bounded FIT.GZ review have offline regression
 coverage. The initial OAuth/tool-discovery CLI slice has SDK protocol tests and
-security review; live account compatibility is unverified. Its scope policy is
-conservative and registration/callback requirements may still block a live run.
+security review. Live authentication exposed regional resource selection,
+`mcp.tools` scope and callback-listener issues, now fixed with regression tests.
+The MCP scope is not a provider-enforced read-only grant; application commands
+restrict the connection to discovery without invoking tools.
 History, FIT acquisition and scheduled COROS sync remain unimplemented. This plan
 contains no credentials, activity identifiers, raw provider payloads, or account data.
 

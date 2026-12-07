@@ -33,7 +33,7 @@ ALLOWED_ENDPOINTS = frozenset(
         "https://mcpus.coros.com/mcp",
     }
 )
-_TIMEOUT_SECONDS = 45.0
+_TIMEOUT_SECONDS = 300.0
 _MAX_TOOL_PAGES = 100
 
 
@@ -77,9 +77,13 @@ def _validate_endpoint(endpoint: str) -> str:
 
 
 def _requested_scope(scopes: tuple[str, ...]) -> str:
-    """Select the documented challenge scope without ever requesting write access."""
+    """Select recognized MCP access; application policy forbids tool execution."""
     read_scopes = tuple(scope for scope in scopes if "write" not in scope.lower())
-    required = tuple(scope for scope in read_scopes if scope.lower() in {"mcp", "read", "mcp:read"})
+    # COROS advertises mcp.tools for MCP access; it is not a read-only grant.
+    # This adapter enforces discovery-only behavior by never invoking tools.
+    required = tuple(
+        scope for scope in read_scopes if scope.lower() in {"mcp", "read", "mcp:read", "mcp.tools"}
+    )
     if len(required) != 1:
         raise CorosConnectionError(
             "COROS authorization challenge did not identify one required read scope"
@@ -232,6 +236,9 @@ class _LoopbackCallback:
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(handler: Any) -> None:
+                if urlparse(handler.path).path != "/callback":
+                    handler.send_error(404)
+                    return
                 if self._callback is None:
                     self._callback = handler.path
                     self._event.set()
@@ -246,16 +253,23 @@ class _LoopbackCallback:
 
         self._server = HTTPServer(("127.0.0.1", 0), Handler)
         self._server.timeout = min(timeout, 0.1)
-        self._thread = threading.Thread(target=self._server.handle_request, daemon=True)
+        self._stopped = threading.Event()
+
+        def serve() -> None:
+            while not self._stopped.is_set() and not self._event.is_set():
+                self._server.handle_request()
+
+        self._thread = threading.Thread(target=serve, daemon=True)
         self.redirect_uri = f"http://127.0.0.1:{self._server.server_port}/callback"
 
     def start(self) -> None:
         self._thread.start()
 
     async def close(self) -> None:
-        self._server.server_close()
+        self._stopped.set()
         if self._thread.is_alive():
             await asyncio.to_thread(self._thread.join)
+        self._server.server_close()
 
     async def callback(self, issuer: str) -> tuple[str, str | None]:
         try:
@@ -352,8 +366,13 @@ class McpSdkProtocol:
             raise CorosConnectionError(
                 "COROS authorization metadata issuer did not match discovery"
             )
+        resource_endpoint = str(resource.get("resource", ""))
+        if endpoint == DEFAULT_ENDPOINT:
+            resource_endpoint = _validate_endpoint(resource_endpoint)
+        else:
+            resource_endpoint = endpoint
         return _validate_metadata(
-            endpoint,
+            resource_endpoint,
             OAuthMetadata(
                 str(resource.get("resource", "")),
                 issuer,
@@ -514,7 +533,13 @@ async def _discover_async(
 ) -> dict[str, Any]:
     endpoint = _validate_endpoint(endpoint)
     sdk = McpSdkProtocol(timeout_seconds=timeout_seconds)
-    metadata = _validate_metadata(endpoint, await sdk.discover(endpoint))
+    metadata = await sdk.discover(endpoint)
+    if endpoint == DEFAULT_ENDPOINT and metadata.resource != endpoint:
+        # The global COROS challenge may select a documented regional resource.
+        # Re-discover there rather than reusing tokens or accepting arbitrary URLs.
+        endpoint = _validate_endpoint(metadata.resource)
+        metadata = await sdk.discover(endpoint)
+    metadata = _validate_metadata(endpoint, metadata)
     store = PrivateConnectionStore(data_dir, metadata, sdk)
     tools, server_version = await sdk.run(
         endpoint, metadata, store, interactive=interactive, print_url=print_url

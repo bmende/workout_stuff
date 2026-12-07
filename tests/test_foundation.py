@@ -27,6 +27,7 @@ def test_repository_private_artifacts_untracked(tmp_path):
 
 
 def test_owner_only_config_and_secret_files(tmp_path, monkeypatch):
+    monkeypatch.delenv("COACHING_DATA_DIR", raising=False)
     config = tmp_path / "config.toml"
     secrets = tmp_path / "secrets.toml"
     config.write_text(
