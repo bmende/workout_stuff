@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import math
 import time
 from datetime import datetime
+from email.utils import parsedate_to_datetime
 from typing import Any, Protocol
 
 import httpx
@@ -19,7 +21,28 @@ class StravaError(RuntimeError):
 
 
 class StravaRateLimitError(StravaError):
-    pass
+    def __init__(self, message: str, *, retry_after_seconds: float | None = None):
+        super().__init__(message)
+        self.retry_after_seconds = retry_after_seconds
+
+
+MAX_RETRY_AFTER_SECONDS = 30
+
+
+def _retry_after_seconds(value: str | None, *, now: float) -> float | None:
+    """Return a finite, non-negative Retry-After delay, if valid."""
+    if not value:
+        return None
+    try:
+        delay = float(value)
+    except ValueError:
+        try:
+            delay = parsedate_to_datetime(value).timestamp() - now
+        except (TypeError, ValueError, OverflowError):
+            return None
+    if not math.isfinite(delay) or delay < 0:
+        return None
+    return delay
 
 
 class Http(Protocol):
@@ -71,9 +94,22 @@ class StravaClient:
                     raise StravaError(f"Strava API returned {response.status_code}")
                 self._raise_if_quota_exhausted(response)
                 return response.json()
+            retry_after = _retry_after_seconds(
+                response.headers.get("Retry-After"), now=time.time()
+            )
+            if retry_after is not None and retry_after > MAX_RETRY_AFTER_SECONDS:
+                raise StravaRateLimitError(
+                    "Strava requested a retry delay that exceeds the client limit",
+                    retry_after_seconds=retry_after,
+                )
             if attempt == 2:
+                if response.status_code == 429:
+                    raise StravaRateLimitError(
+                        "Strava API rate-limit retry exhausted",
+                        retry_after_seconds=retry_after,
+                    )
                 raise StravaError(f"Strava API retry exhausted ({response.status_code})")
-            time.sleep(min(2**attempt, 2))
+            time.sleep(retry_after if retry_after is not None else min(2**attempt, 2))
         raise AssertionError
 
     @staticmethod

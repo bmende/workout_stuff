@@ -5,7 +5,7 @@ import pytest
 
 from coaching.oauth import TokenStore
 from coaching.storage import Store
-from coaching.strava import StravaClient, StravaRateLimitError
+from coaching.strava import StravaClient, StravaError, StravaRateLimitError
 from coaching.strava_commands import (
     StravaCommandError,
     get_strava_activity,
@@ -100,6 +100,84 @@ def test_every_query_requires_lock_and_describes_absent_fields_and_units():
     assert detail["provenance"]["absent_fields"] == ["description", "gear", "map"]
     assert streams["provenance"]["absent_fields"] == ["heartrate"]
     assert streams["provenance"]["units"] == {"time": "s", "watts": "W", "heartrate": "bpm"}
+
+
+def test_keyed_streams_preserve_metadata_and_report_boundary_fields():
+    class KeyedStreamsClient(FakeClient):
+        def streams(self, activity_id, keys):
+            self.calls.append(("streams", activity_id, keys))
+            return {
+                "time": {
+                    "type": "time",
+                    "series_type": "time",
+                    "original_size": 3,
+                    "resolution": "high",
+                    "data": [0, 1, 2],
+                },
+                "watts": {
+                    "type": "watts",
+                    "series_type": "distance",
+                    "original_size": 2,
+                    "resolution": "medium",
+                    "data": [100, 120],
+                },
+            }
+
+    client, calls = KeyedStreamsClient(), []
+    result = get_strava_streams(
+        client,
+        42,
+        ("time", "watts", "heartrate"),
+        lock=lock_for(calls),
+    )
+
+    assert result["streams"] == [
+        {
+            "type": "time",
+            "series_type": "time",
+            "original_size": 3,
+            "resolution": "high",
+            "data": [0, 1, 2],
+        },
+        {
+            "type": "watts",
+            "series_type": "distance",
+            "original_size": 2,
+            "resolution": "medium",
+            "data": [100, 120],
+        },
+    ]
+    assert [stream["type"] for stream in result["streams"]] == ["time", "watts"]
+    assert result["provenance"]["absent_fields"] == ["heartrate"]
+    assert result["provenance"]["units"] == {
+        "time": "s",
+        "watts": "W",
+        "heartrate": "bpm",
+    }
+    assert result["provenance"]["provider"] == "strava"
+    assert result["provenance"]["persisted"] is False
+    assert client.calls == [("streams", "42", ["time", "watts", "heartrate"])]
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"time": {"type": "distance", "data": [0]}},
+        {"time": [0, 1]},
+    ],
+)
+def test_keyed_streams_reject_malformed_metadata(payload):
+    class MalformedStreamsClient(FakeClient):
+        def streams(self, activity_id, keys):
+            return payload
+
+    with pytest.raises(StravaError, match="keyed stream metadata is invalid"):
+        get_strava_streams(
+            MalformedStreamsClient(),
+            42,
+            ("time",),
+            lock=lambda: recording_lock([]),
+        )
 
 
 def test_truncated_sync_persists_but_does_not_advance_checkpoint(tmp_path):
