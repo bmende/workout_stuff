@@ -159,7 +159,11 @@ These bounded local inventories keep canonical activities, provider source recor
 and original files separate. Source associations use only explicit confirmed links;
 missing metrics stay missing. Local IDs and file SHA-256 hashes identify records
 without printing raw payloads, provider identifiers or storage paths. Use a file
-hash with `coaching review-fit SHA256`. Text timestamps use the configured display
+hash with `coaching review-fit SHA256 --text` for a readable analysis summary;
+omit `--text` for the existing detailed JSON output. Text review reports per-field
+valid durations, weighted means, timer assumptions, limitations and lap availability,
+not raw samples or routes. It does not label recorded power as measured without
+separate evidence. Text timestamps use the configured display
 timezone; JSON retains stored UTC timestamps and SI units. Limits are 1–100;
 offsets are nonnegative. Pagination reflects the current database, not a fixed
 snapshot. These commands perform no provider calls, but normal local initialization

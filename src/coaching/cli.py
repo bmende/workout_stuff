@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import hashlib
 import json
 import math
 import os
+import re
+import stat
 import sys
+import tempfile
 import unicodedata
 import webbrowser
 from datetime import UTC, datetime
@@ -16,7 +20,7 @@ from zoneinfo import ZoneInfo
 
 from .authorization import AuthorizationError, authorize_strava
 from .config import ConfigurationError, Settings, configure_strava_credentials
-from .fit import import_fit, review_fit
+from .fit import MAX_FIT_BYTES, FitImportError, import_fit, review_fit
 from .locks import ProcessLocked, exclusive_lock
 from .oauth import TokenStore
 from .privacy import main as check_private_artifacts
@@ -56,6 +60,7 @@ def parser() -> argparse.ArgumentParser:
     fit_import.add_argument("path", type=Path)
     fit_review = sub.add_parser("review-fit", help="review a stored original FIT by SHA-256")
     fit_review.add_argument("sha256")
+    fit_review.add_argument("--text", action="store_true", help="show a readable summary")
     sub.add_parser("totals", help="show explicitly linked canonical activity totals")
     sync_enable = sub.add_parser(
         "sync-enable", help="enable a provider for externally scheduled sync"
@@ -229,6 +234,63 @@ def _print_inventory(args: argparse.Namespace, store: Store, timezone: ZoneInfo)
             )
 
 
+def _print_fit_review(review):
+    def text(value):
+        return "unavailable" if value is None else _inventory_text(str(value))
+
+    def intervals(summary, indent=""):
+        if summary is None:
+            print(f"{indent}Observed intervals: unavailable")
+            return
+        eligible = text(summary.get("observed_eligible_seconds"))
+        print(f"{indent}Observed eligible seconds: {eligible}")
+        paused = text(summary.get("paused_seconds_within_short_intervals"))
+        unknown = text(summary.get("excluded_unknown_timer_seconds"))
+        print(f"{indent}Paused seconds within short intervals: {paused}")
+        print(f"{indent}Excluded unknown timer seconds: {unknown}")
+        for field, label, unit in (
+            ("heart_rate", "Heart rate", "bpm"),
+            ("speed", "Speed", "m/s"),
+            ("cadence", "Cadence", "rpm"),
+            ("power", "Power", "W"),
+        ):
+            values = summary.get("fields", {}).get(field, {})
+            print(
+                f"{indent}{label}: valid {text(values.get('valid_seconds'))} s; "
+                f"weighted mean {text(values.get('weighted_mean'))} {unit}"
+            )
+
+    metrics = review.metrics
+    print("FIT review")
+    print(f"Records: {text(metrics.get('record_count'))}; laps: {text(metrics.get('lap_count'))}")
+    intervals(metrics.get("observed_intervals"))
+    print("Power: FIT record power; measurement method unknown.")
+    print(f"Timer provenance: {text(review.provenance.get('timer_state'))}")
+    print(
+        "Intervals use adjacent original records and the left sample; gaps, clock issues, "
+        "and unknown timer state can exclude time. No timer events means active is assumed."
+    )
+    print(f"Maximum eligible interval: {text(review.provenance.get('max_interval_seconds'))} s")
+    limitations = ", ".join(text(item) for item in review.limitations) or "none reported"
+    print(f"Limitations: {limitations}")
+    for lap in metrics.get("lap_summaries", []):
+        print(f"Lap {text(lap.get('ordinal'))}:")
+        start, end = text(lap.get("start_time")), text(lap.get("end_time"))
+        print(f"  Boundaries: start {start}; end {end}; end source {text(lap.get('end_source'))}")
+        reason = lap.get("unavailable_reason")
+        print(f"  Summary availability: {text(reason) if reason else 'available'}")
+        source = lap.get("source_metrics", {})
+        for key, label, unit in (
+            ("total_distance", "Distance", "m"),
+            ("total_elapsed_time", "Elapsed time", "s"),
+            ("total_timer_time", "Timer time", "s"),
+        ):
+            value = source.get(key, {}).get("value")
+            if value is not None:
+                print(f"  {label}: {text(value)} {unit}")
+        intervals(lap.get("observed_intervals"), "  ")
+
+
 def _coros_pair_command(commands, args):
     # Selection and execution share one lock so another process cannot replace
     # the selected pair between these operations.
@@ -260,10 +322,111 @@ def _confirm_keep(prompt: str) -> bool:
         print("Please answer yes or no.")
 
 
+def _require_private_review_dir(path: Path) -> None:
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ConfigurationError("review storage directory is not private")
+
+
+def _review_verified_fit(raw_dir: Path, sha256: str):
+    for suffix in (".fit", ".fit.gz"):
+        source = raw_dir / f"{sha256}{suffix}"
+        try:
+            info = source.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(info.st_mode):
+            raise FitImportError("not a regular file")
+        fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as original:
+            info = os.fstat(original.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_FIT_BYTES:
+                raise FitImportError("not a regular FIT file within the byte limit")
+            # Decode the bytes we hashed, not the original path reopened after verification.
+            with tempfile.TemporaryDirectory(dir=raw_dir, prefix=".review-") as work_dir:
+                snapshot = Path(work_dir) / f"original{suffix}"
+                digest = hashlib.sha256()
+                remaining = MAX_FIT_BYTES
+                with snapshot.open("wb") as copy:
+                    while chunk := original.read(min(1024 * 1024, remaining + 1)):
+                        remaining -= len(chunk)
+                        if remaining < 0:
+                            raise FitImportError("FIT exceeds byte limit")
+                        digest.update(chunk)
+                        copy.write(chunk)
+                if digest.hexdigest() != sha256:
+                    raise FitImportError("FIT SHA-256 mismatch")
+                return review_fit(snapshot, sha256)
+    raise FileNotFoundError
+
+
+def _review_fit_command(args) -> int:
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", args.sha256):
+        print(
+            "FIT review failed: SHA-256 must be exactly 64 hexadecimal characters",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        settings = Settings.from_environment()
+        data_dir = (args.data_dir or settings.data_dir).expanduser()
+    except (ConfigurationError, OSError, ValueError, RuntimeError, TypeError, AttributeError):
+        print("FIT review failed: invalid or unavailable settings", file=sys.stderr)
+        return 1
+
+    try:
+        # Review requires existing storage, not database or directory initialization.
+        _require_private_review_dir(data_dir)
+        lock_path = data_dir / ".writer.lock"
+        try:
+            lock_info = lock_path.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            if not stat.S_ISREG(lock_info.st_mode) or lock_info.st_uid != os.getuid():
+                raise ConfigurationError("invalid writer lock")
+        with exclusive_lock(lock_path):
+            raw_dir = data_dir / "raw"
+            _require_private_review_dir(raw_dir)
+            review = _review_verified_fit(raw_dir, args.sha256.lower())
+    except ProcessLocked:
+        print("FIT review failed: storage busy", file=sys.stderr)
+        return 1
+    except ConfigurationError:
+        print("FIT review failed: storage is not private or the lock is invalid", file=sys.stderr)
+        return 1
+    except (FitImportError, OSError, ValueError):
+        print(
+            "FIT review failed: original FIT unavailable, invalid, or SHA-256 mismatch",
+            file=sys.stderr,
+        )
+        return 1
+
+    if args.text:
+        _print_fit_review(review)
+    else:
+        print(
+            json.dumps(
+                {
+                    "kind": review.kind,
+                    "metrics": review.metrics,
+                    "coverage": review.coverage,
+                    "limitations": review.limitations,
+                    "provenance": review.provenance,
+                },
+                sort_keys=True,
+                default=str,
+            )
+        )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     if args.command == "check-private-artifacts":
         return check_private_artifacts()
+    if args.command == "review-fit":
+        return _review_fit_command(args)
     settings = Settings.from_environment()
     if args.data_dir:
         settings = type(settings)(
@@ -494,25 +657,6 @@ def main(argv: list[str] | None = None) -> int:
                 "fitdecode",
             )
         print(json.dumps({"sha256": digest, "path": str(stored), "new": inserted}, sort_keys=True))
-        return 0
-    if args.command == "review-fit":
-        raw_dir = settings.data_dir / "raw"
-        candidates = (raw_dir / f"{args.sha256}.fit", raw_dir / f"{args.sha256}.fit.gz")
-        path = next((candidate for candidate in candidates if candidate.exists()), candidates[0])
-        review = review_fit(path, args.sha256)
-        print(
-            json.dumps(
-                {
-                    "kind": review.kind,
-                    "metrics": review.metrics,
-                    "coverage": review.coverage,
-                    "limitations": review.limitations,
-                    "provenance": review.provenance,
-                },
-                sort_keys=True,
-                default=str,
-            )
-        )
         return 0
     if args.command == "totals":
         print(json.dumps(store.sport_totals(), sort_keys=True))

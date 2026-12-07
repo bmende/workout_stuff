@@ -128,7 +128,13 @@ observed-interval time-weighted summaries, explicit timer pause handling, conser
 clock-recovery exclusions and native/compressed speed precedence. Full offline
 suite: 184 passed, two skipped; Ruff, changed-file formatting and privacy checks
 passed. See metrics.md for interval assumptions and limitations. Computed per-lap
-summaries, readable selected-activity reviews and safe operational workflows remain
-follow-ups, along with a runnable container persistence check. Container execution
+summaries and a readable `review-fit SHA --text` view are now implemented in a
+subsequent slice. Review validates private storage, rejects symlink/nonregular
+originals, verifies the exact original-byte hash and decodes a bounded private
+snapshot under the shared writer lock without database setup. The shared lock
+opens without following symlinks and validates its file descriptor. Full suite:
+225 passed, two skipped; Ruff, whitespace and privacy checks passed. Explicit
+activity/source linking and safe backup/restore workflows remain follow-ups,
+along with a runnable container persistence check. Container execution
 remains unverified where the daemon is unavailable. Scheduled acquisition has
 offline coverage only and remains disabled.
