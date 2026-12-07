@@ -41,7 +41,6 @@ def provider_status(settings):
                 settings.strava_client_id and settings.strava_client_secret
             ),
             "stored_authorization": _stored_authorization(settings.token_path, "strava"),
-            "live_connection": "not_checked",
         },
         "coros": {
             "stored_authorization": _stored_authorization(
@@ -49,6 +48,5 @@ def provider_status(settings):
                 "coros_mcp_connection",
                 nested=True,
             ),
-            "live_connection": "not_checked",
         },
     }

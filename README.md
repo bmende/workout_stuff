@@ -153,7 +153,8 @@ that automated equipment-aware classification is implemented.
 contacting either provider. Each provider entry is an object rather than the older
 boolean placeholder. Strava includes `application_configured` (both client ID and
 secret supplied). Both providers report `stored_authorization` as `present`,
-`absent` or `unreadable`, and `live_connection` as `not_checked`. COROS checks its
+`absent` or `unreadable`. Status does not include a live-connectivity field or
+perform a live check. COROS checks its
 separate MCP credential store, not the Strava token file. Registration without a
 token is not stored authorization. Presence does not verify expiry, refreshability,
 scopes or provider acceptance; unreadable credentials are reported without exposing

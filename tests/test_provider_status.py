@@ -27,7 +27,7 @@ def test_status_absent_and_no_network(tmp_path, monkeypatch, capsys):
     assert result["strava"]["application_configured"] is False
     for provider in result.values():
         assert provider["stored_authorization"] == "absent"
-        assert provider["live_connection"] == "not_checked"
+        assert "live_connection" not in provider
 
 
 def test_status_present_expired_tokens_and_redaction(tmp_path, monkeypatch, capsys):
@@ -56,7 +56,7 @@ def test_status_present_expired_tokens_and_redaction(tmp_path, monkeypatch, caps
     assert result["strava"]["application_configured"] is True
     encoded = json.dumps(result)
     assert "synthetic" not in encoded
-    assert all(p["live_connection"] == "not_checked" for p in result.values())
+    assert all("live_connection" not in p for p in result.values())
 
 
 @pytest.mark.parametrize(
@@ -91,4 +91,4 @@ def test_status_unreadable_or_registration_only(tmp_path, capsys, kind):
     assert result["coros"]["stored_authorization"] == (
         "absent" if kind == "registration_only" else "unreadable"
     )
-    assert result["coros"]["live_connection"] == "not_checked"
+    assert "live_connection" not in result["coros"]
