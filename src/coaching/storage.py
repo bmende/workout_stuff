@@ -12,6 +12,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 SCHEMA_VERSION = 1
+INVENTORY_DEFAULT_LIMIT = 20
+INVENTORY_MAX_LIMIT = 100
+_MAX_SQLITE_INTEGER = (1 << 63) - 1
 
 _MIGRATION_1 = """
 CREATE TABLE IF NOT EXISTS activities (
@@ -239,6 +242,49 @@ class Store:
                     activity_id=excluded.activity_id, confirmed_at=excluded.confirmed_at""",
                 (source_record_id, activity_id, utc_now()),
             )
+
+    def _inventory_page(self, query: str, limit: int, offset: int) -> list[dict]:
+        if not isinstance(limit, int) or not 1 <= limit <= INVENTORY_MAX_LIMIT:
+            raise ValueError(f"limit must be an integer from 1 to {INVENTORY_MAX_LIMIT}")
+        if not isinstance(offset, int) or offset < 0:
+            raise ValueError("offset must be a non-negative integer")
+        if offset > _MAX_SQLITE_INTEGER:
+            return []  # Past any possible page, without overflowing SQLite's integer binding.
+        with self.connection() as db:
+            return [dict(row) for row in db.execute(query, (limit, offset))]
+
+    def list_activities(
+        self, *, limit: int = INVENTORY_DEFAULT_LIMIT, offset: int = 0
+    ) -> list[dict]:
+        """List canonical rows, including those without a confirmed source link."""
+        return self._inventory_page(
+            """SELECT id AS activity_id, sport_class, started_at_utc, distance_m
+            FROM activities ORDER BY id LIMIT ? OFFSET ?""",
+            limit,
+            offset,
+        )
+
+    def list_sources(self, *, limit: int = INVENTORY_DEFAULT_LIMIT, offset: int = 0) -> list[dict]:
+        """List source records and their explicitly confirmed links, if any."""
+        return self._inventory_page(
+            """SELECT s.id AS source_record_id, s.provider, s.sport,
+                      s.started_at_utc, s.distance_m, s.fetched_at,
+                      link.activity_id, link.confirmed_at
+            FROM source_records AS s
+            LEFT JOIN source_links AS link ON link.source_record_id = s.id
+            ORDER BY s.id LIMIT ? OFFSET ?""",
+            limit,
+            offset,
+        )
+
+    def list_files(self, *, limit: int = INVENTORY_DEFAULT_LIMIT, offset: int = 0) -> list[dict]:
+        """List original-file metadata without paths or inferred associations."""
+        return self._inventory_page(
+            """SELECT sha256, source, parser_version, acquired_at, bytes
+            FROM original_files ORDER BY sha256 LIMIT ? OFFSET ?""",
+            limit,
+            offset,
+        )
 
     def sport_totals(self) -> dict[str, dict[str, float | int]]:
         """Totals count only confirmed links once; unlinked records remain separate."""

@@ -147,6 +147,24 @@ and flag conflicts; do not classify every ride's power as measured or use estima
 as ground truth for power-based metrics. This is an analysis policy, not a claim
 that automated equipment-aware classification is implemented.
 
+## Local activity inventory
+
+```bash
+coaching activities list --limit 20 --offset 0
+coaching sources list --json
+coaching files list
+```
+
+These bounded local inventories keep canonical activities, provider source records,
+and original files separate. Source associations use only explicit confirmed links;
+missing metrics stay missing. Local IDs and file SHA-256 hashes identify records
+without printing raw payloads, provider identifiers or storage paths. Use a file
+hash with `coaching review-fit SHA256`. Text timestamps use the configured display
+timezone; JSON retains stored UTC timestamps and SI units. Limits are 1–100;
+offsets are nonnegative. Pagination reflects the current database, not a fixed
+snapshot. These commands perform no provider calls, but normal local initialization
+and migrations may write files. Displayed workout metadata is still private.
+
 ## Current commands
 
 ```bash

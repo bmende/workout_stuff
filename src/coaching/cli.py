@@ -5,10 +5,14 @@ from __future__ import annotations
 import argparse
 import getpass
 import json
+import math
 import os
 import sys
+import unicodedata
 import webbrowser
+from datetime import UTC, datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from .authorization import AuthorizationError, authorize_strava
 from .config import ConfigurationError, Settings, configure_strava_credentials
@@ -16,8 +20,28 @@ from .fit import import_fit, review_fit
 from .locks import ProcessLocked, exclusive_lock
 from .oauth import TokenStore
 from .privacy import main as check_private_artifacts
-from .storage import Store
+from .storage import INVENTORY_DEFAULT_LIMIT, INVENTORY_MAX_LIMIT, Store
 from .sync import Scheduler
+
+_INVENTORIES = {
+    "activities": ("canonical activities", Store.list_activities),
+    "sources": ("source records", Store.list_sources),
+    "files": ("original files", Store.list_files),
+}
+
+
+def _inventory_limit(value: str) -> int:
+    limit = int(value)
+    if not 1 <= limit <= INVENTORY_MAX_LIMIT:
+        raise argparse.ArgumentTypeError(f"limit must be from 1 to {INVENTORY_MAX_LIMIT}")
+    return limit
+
+
+def _inventory_offset(value: str) -> int:
+    offset = int(value)
+    if offset < 0:
+        raise argparse.ArgumentTypeError("offset must be non-negative")
+    return offset
 
 
 def parser() -> argparse.ArgumentParser:
@@ -122,7 +146,87 @@ def parser() -> argparse.ArgumentParser:
         child.set_defaults(command=old_name)
     sync_status = sync_actions.add_parser("status", help="show persisted scheduling state")
     sync_status.set_defaults(command="sync-status")
+    for name, (label, _) in _INVENTORIES.items():
+        group = sub.add_parser(name, help=f"inspect local {label}")
+        actions = group.add_subparsers(dest="inventory_action", required=True)
+        listing = actions.add_parser("list", help=f"list local {label} without provider calls")
+        listing.add_argument(
+            "--limit",
+            type=_inventory_limit,
+            default=INVENTORY_DEFAULT_LIMIT,
+            help=f"maximum rows (1–{INVENTORY_MAX_LIMIT}, default: %(default)s)",
+        )
+        listing.add_argument(
+            "--offset", type=_inventory_offset, default=0, help="skip this many rows"
+        )
+        listing.add_argument("--json", action="store_true", help="emit a JSON array with UTC times")
     return result
+
+
+def _local_inventory_time(value: str | None, timezone: ZoneInfo) -> str:
+    if not value:
+        return "—"
+    try:
+        when = datetime.fromisoformat(value)
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=UTC)
+        return when.astimezone(timezone).isoformat(sep=" ", timespec="seconds")
+    except (ValueError, OverflowError):
+        return "—"
+
+
+def _inventory_text(value: object) -> str:
+    return "".join(
+        (f"\\u{ord(char):04x}" if ord(char) <= 0xFFFF else f"\\U{ord(char):08x}")
+        if unicodedata.category(char) in {"Cc", "Cf"}
+        else char
+        for char in str(value)
+    )
+
+
+def _inventory_distance(value: object) -> str:
+    if isinstance(value, bool):
+        return "—"
+    try:
+        metres = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return "—"
+    return f"{metres:,.0f} m" if math.isfinite(metres) and metres >= 0 else "—"
+
+
+def _print_inventory(args: argparse.Namespace, store: Store, timezone: ZoneInfo) -> None:
+    label, listing = _INVENTORIES[args.command]
+    rows = listing(store, limit=args.limit, offset=args.offset)
+    if args.json:
+        print(json.dumps(rows, sort_keys=True))
+        return
+    if not rows:
+        print(f"No {label} on this page.")
+        return
+    print(f"Local {label} (times in {timezone.key}):")
+    for row in rows:
+        if args.command == "files":
+            acquired = _local_inventory_time(row["acquired_at"], timezone)
+            parser_version = _inventory_text(row["parser_version"] or "unknown")
+            print(
+                f"  {_inventory_text(row['sha256'])}  {_inventory_text(row['source'])}  "
+                f"{row['bytes']} bytes  acquired: {acquired}  parser: {parser_version}"
+            )
+            continue
+        started = _local_inventory_time(row["started_at_utc"], timezone)
+        distance = _inventory_distance(row["distance_m"])
+        if args.command == "activities":
+            sport_class = _inventory_text(row["sport_class"])
+            print(f"  activity #{row['activity_id']}  {sport_class}  {started}  {distance}")
+        else:
+            sport = _inventory_text(row["sport"] or "unknown")
+            provider = _inventory_text(row["provider"])
+            linked = row["activity_id"]
+            link = "unlinked" if linked is None else f"linked to activity #{linked}"
+            print(
+                f"  source #{row['source_record_id']}  {provider}  "
+                f"{sport}  {started}  {distance}  {link}"
+            )
 
 
 def _coros_pair_command(commands, args):
@@ -172,6 +276,9 @@ def main(argv: list[str] | None = None) -> int:
     settings.initialize()
     store = Store(settings.database_path)
     store.migrate()
+    if args.command in _INVENTORIES:
+        _print_inventory(args, store, settings.timezone)
+        return 0
     if args.command == "init":
         print(
             json.dumps(
