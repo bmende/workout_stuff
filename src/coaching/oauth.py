@@ -130,7 +130,7 @@ class TokenStore:
     def load_all(self) -> dict:
         try:
             self._validate_parent()
-            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | os.O_NONBLOCK
             fd = os.open(self.path, flags)
         except FileNotFoundError:
             return {}

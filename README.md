@@ -147,6 +147,19 @@ and flag conflicts; do not classify every ride's power as measured or use estima
 as ground truth for power-based metrics. This is an analysis policy, not a claim
 that automated equipment-aware classification is implemented.
 
+## Local provider status
+
+`coaching status` checks local configuration and stored authorization, without
+contacting either provider. Each provider entry is an object rather than the older
+boolean placeholder. Strava includes `application_configured` (both client ID and
+secret supplied). Both providers report `stored_authorization` as `present`,
+`absent` or `unreadable`, and `live_connection` as `not_checked`. COROS checks its
+separate MCP credential store, not the Strava token file. Registration without a
+token is not stored authorization. Presence does not verify expiry, refreshability,
+scopes or provider acceptance; unreadable credentials are reported without exposing
+contents or private file paths. Scheduling enablement remains a separate setting
+shown by `coaching sync status`.
+
 ## Local activity inventory
 
 ```bash

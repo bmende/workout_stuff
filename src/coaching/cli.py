@@ -635,12 +635,14 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
     if args.command == "status":
+        from .provider_status import provider_status
+
         print(
             json.dumps(
                 {
                     "data_dir": str(settings.data_dir),
                     "timezone": settings.timezone.key,
-                    "providers": {"strava": bool(settings.strava_client_id), "coros": False},
+                    "providers": provider_status(settings),
                 },
                 sort_keys=True,
             )
