@@ -18,6 +18,7 @@ def test_scheduler_disabled_independent_failure_restart_and_overlap(tmp_path):
         raise RuntimeError("synthetic")
 
     def strava():
+        store.set_state("job-writes-on-separate-connection", {"safe": True})
         calls.append("strava")
         return {"cursor": "synthetic"}
 

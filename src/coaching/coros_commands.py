@@ -225,27 +225,45 @@ def _records(response: Any) -> list[dict[str, Any]]:
 class CorosCommands:
     """Synchronous bounded operations for a CLI caller sharing the writer lock."""
 
-    def __init__(self, data_dir: Path, store: Store, invoke: Callable[[McpOperation], Any]):
+    def __init__(
+        self,
+        data_dir: Path,
+        store: Store,
+        invoke: Callable[[McpOperation], Any],
+        *,
+        writer_locked: bool = False,
+    ):
         self.data_dir, self.store, self.invoke = data_dir, store, invoke
+        self.writer_locked = writer_locked
 
-    def _call(self, tool: str, arguments: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
+    def _writer_lock(self):
+        from contextlib import nullcontext
+
+        return (
+            nullcontext() if self.writer_locked else exclusive_lock(self.data_dir / ".writer.lock")
+        )
+
+    def _call(
+        self, tool: str, arguments: dict[str, Any]
+    ) -> tuple[Any, dict[str, Any], dict[str, Any]]:
+        """Invoke one tool and retain a pointer to its exact private response envelope."""
         schemas, _ = _load_schemas(self.data_dir)
         schema = schemas.get(tool)
         if schema is None:
             raise CorosCommandError("approved COROS tool is absent from saved schemas")
         _validate_arguments(schema, arguments)
         response = self.invoke(McpOperation(tool, arguments))
-        _private_response(self.data_dir, tool, schema, response)
-        return _extract_response(response), schema
+        provenance = _private_response(self.data_dir, tool, schema, response)
+        return _extract_response(response), schema, provenance
 
     def history(
         self, start: date, end: date, *, limit: int = 20, sport_type_codes: list[int] | None = None
     ) -> list[dict[str, Any]]:
         arguments = _history_arguments(start, end, limit, sport_type_codes)
-        with _LOCK, exclusive_lock(self.data_dir / ".writer.lock"):
-            response, schema = self._call(_HISTORY, arguments)
+        with _LOCK, self._writer_lock():
+            response, schema, raw_provenance = self._call(_HISTORY, arguments)
             activities = _records(response)
-            provenance = _private_response(self.data_dir, _HISTORY, schema, response)
+            provenance = raw_provenance
             for activity in activities:
                 self.store.upsert_source(
                     "coros", activity["labelId"], activity, sport=str(activity["sportType"])
@@ -259,7 +277,7 @@ class CorosCommands:
 
     def select(self, label_id: str, sport_type: int) -> None:
         pair = _activity_pair(label_id, sport_type)
-        with _LOCK, exclusive_lock(self.data_dir / ".writer.lock"):
+        with _LOCK, self._writer_lock():
             with self.store.connection() as db:
                 row = db.execute(
                     "SELECT sport FROM source_records WHERE provider='coros' AND external_id=?",
@@ -278,23 +296,23 @@ class CorosCommands:
         return _activity_pair(selected.get("labelId"), selected.get("sportType"))
 
     def detail(self) -> dict[str, Any]:
-        with _LOCK, exclusive_lock(self.data_dir / ".writer.lock"):
+        with _LOCK, self._writer_lock():
             pair = self._selected()
-            response, schema = self._call(_DETAIL, pair)
-            provenance = _private_response(self.data_dir, _DETAIL, schema, response)
+            response, schema, raw_provenance = self._call(_DETAIL, pair)
+            provenance = raw_provenance
             return {"source": pair, "provenance": provenance}
 
     def laps(self) -> dict[str, Any]:
-        with _LOCK, exclusive_lock(self.data_dir / ".writer.lock"):
+        with _LOCK, self._writer_lock():
             pair = self._selected()
-            response, schema = self._call(_LAPS, pair)
-            provenance = _private_response(self.data_dir, _LAPS, schema, response)
+            response, schema, raw_provenance = self._call(_LAPS, pair)
+            provenance = raw_provenance
             return {"source": pair, "provenance": provenance}
 
     def fit(self, *, tool: str = "queryActivityFitFileDownloadUrls") -> dict[str, Any]:
         if tool not in _FIT_TOOLS:
             raise CorosCommandError("FIT operation is not approved")
-        with _LOCK, exclusive_lock(self.data_dir / ".writer.lock"):
+        with _LOCK, self._writer_lock():
             pair = self._selected()
             status_key = f"coros:fit:{pair['labelId']}:{pair['sportType']}"
             previous = self.store.get_state(status_key)
@@ -312,18 +330,28 @@ class CorosCommands:
             quota["attempts"] = int(quota.get("attempts", 0)) + 1
             self.store.set_state("coros:fit_quota", quota)
             self.store.set_state(status_key, {"status": "requested", "attempt": quota["attempts"]})
+            # FIT tools have not advertised a stable common schema.  The activity
+            # identity is always sufficient to select exactly one activity; request
+            # the optional one-item bound only when the discovered schema accepts it.
+            schemas, _ = _load_schemas(self.data_dir)
+            schema = schemas.get(tool)
+            if schema is None:
+                raise CorosCommandError("approved COROS tool is absent from saved schemas")
+            arguments = dict(pair)
+            if "limit" in schema.get("properties", {}):
+                arguments["limit"] = 1
             try:
-                response, schema = self._call(tool, {**pair, "limit": 1})
+                response, schema, raw_provenance = self._call(tool, arguments)
             except Exception:
                 self.store.set_state(status_key, {"status": "failed", "attempt": quota["attempts"]})
                 raise
-            provenance = _private_response(self.data_dir, tool, schema, response)
+            provenance = raw_provenance
             self.store.set_state(status_key, {"status": "available", "provenance": provenance})
             return {"source": pair, "status": "available", "provenance": provenance}
 
     def mark_fit_downloaded(self) -> None:
         """Called only by the download owner after private bytes were safely stored."""
-        with _LOCK, exclusive_lock(self.data_dir / ".writer.lock"):
+        with _LOCK, self._writer_lock():
             pair = self._selected()
             self.store.set_state(
                 f"coros:fit:{pair['labelId']}:{pair['sportType']}", {"status": "downloaded"}

@@ -34,11 +34,18 @@ Strava streams used keyed objects, now normalized without discarding metadata.
 
 ## Remaining work and known limitations
 
-- FIT acquisition is not wired into the CLI and no live FIT has been requested.
-  Downloader hardening has offline coverage but its production transport needs
-  additional regression testing/review before live use.
-- Scheduled provider jobs are not wired. `sync-run-due` remains inert for enabled
-  providers without jobs. No scheduler was enabled or installed.
+- `coaching coros-fetch-fit` requests one selected activity using direct delivery;
+  `--url-delivery --approved-host VERIFIED_HOST` explicitly selects URL delivery.
+  Only a standard embedded binary resource or an explicit structured downloadUrl
+  is accepted. Other formats and unverified hosts fail closed. A first live run-FIT
+  attempt failed with an internal type error before a usable response was retained;
+  it counts against the authorized live attempt budget. No live FIT is stored or
+  claimed verified. A ride FIT has not been requested.
+- `sync-run-due` now constructs bounded summary jobs for authorized providers.
+  It performs no network requests unless the provider is explicitly enabled and due.
+  Each job covers at most seven days and 20 summaries; failures are independent.
+  COROS scheduled FIT acquisition is not configured pending manual FIT proof.
+  No scheduler was enabled or installed.
 - The scheduler core persists exponential retry/checkpoint state and serializes
   callbacks; injected-job tests do not prove actual provider acquisition.
 - Strava quota headers stop further calls on exhaustion, but 429 Retry-After
@@ -48,5 +55,9 @@ Strava streams used keyed objects, now normalized without discarding metadata.
 - Live verification permission is time-limited and must be renewed before expiry
   or a live task likely to overrun it. Saved credentials alone do not renew consent.
 
-Offline checkpoint: 92 tests passed, two skipped; Ruff passed. This is not a claim
+Offline checkpoint: 96 tests passed, two skipped; Ruff passed. A production
+HTTPResponse adapter regression now covers pinned transport response consumption;
+embedded FIT byte preservation/idempotence also has synthetic coverage. Review
+added schema-dependent FIT arguments, but this is not a confirmed diagnosis of
+the live type error and no live retry was performed. This is not a claim
 that FIT retrieval, automated acquisition or cross-provider fidelity is complete.

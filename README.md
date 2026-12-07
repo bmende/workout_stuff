@@ -131,8 +131,10 @@ The adapter accepts an unambiguous advertised `read`, `mcp:read`, `mcp` or
 The application restricts this connection to discovery and never invokes tools.
 It does not support arbitrary
 third-party identity providers. Automated tests use synthetic credentials and
-injected transports; they do not access live accounts. History queries, FIT acquisition, Wahoo visibility and scheduled
-COROS sync still require later implementation and explicit live verification.
+injected transports; they do not access live accounts. Bounded live history and
+detail/stream queries have subsequently succeeded; FIT retrieval and Wahoo file
+fidelity remain unverified. See [acquisition progress](docs/acquisition-progress.md)
+for the new commands, verified behavior and remaining limitations.
 
 ## Current commands
 
@@ -167,8 +169,12 @@ coaching sync-disable strava
 coaching sync-run-due
 ```
 
-An enabled provider without a configured job reports `not_configured`; it does
-not make a network request or claim a successful sync.
+Authorized providers now have bounded seven-day summary jobs. An enabled provider
+without credentials reports `not_configured`. COROS FIT downloads are not yet part
+of scheduled jobs. Jobs share the manual writer lock and persist retry/due state.
+No external scheduler is installed by these commands. A periodic local invocation
+could use an OS scheduler to run `/absolute/path/to/.venv/bin/coaching sync-run-due`;
+leave it unconfigured until manual acquisition and backups are verified.
 
 ## Provider and deployment boundaries
 

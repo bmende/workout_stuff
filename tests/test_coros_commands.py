@@ -131,6 +131,34 @@ def test_raw_provenance_is_private_and_response_resource_is_not_fetched_or_retur
     assert saved["schema"] == TOOLS[-1]["inputSchema"]
 
 
+def test_fit_uses_discovered_arguments_and_retains_raw_response(commands, tmp_path):
+    service, invoker, store = commands
+    service.history(date(2025, 1, 1), date(2025, 1, 2))
+    service.select("known", 0)
+    schemas = json.loads((tmp_path / "raw" / "coros-mcp-tools.json").read_text())
+    for tool in schemas["tools"]:
+        if tool["name"] == "downloadActivityFitFiles":
+            tool["inputSchema"] = {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["labelId", "sportType"],
+                "properties": {
+                    "labelId": {"type": "string"},
+                    "sportType": {"type": "integer"},
+                },
+            }
+    (tmp_path / "raw" / "coros-mcp-tools.json").write_text(json.dumps(schemas))
+
+    result = service.fit(tool="downloadActivityFitFiles")
+
+    assert result["status"] == "available"
+    assert invoker.calls[-1].tool_name == "downloadActivityFitFiles"
+    assert invoker.calls[-1].arguments == {"labelId": "known", "sportType": 0}
+    saved = json.loads((tmp_path / result["provenance"]["path"]).read_text())
+    assert saved["response"] == {"json": {"ok": True}}
+    assert store.get_state("coros:fit:known:0")["status"] == "available"
+
+
 def test_fit_quota_is_durable_and_repeated_download_status_skips_call(commands):
     service, invoker, store = commands
     service.history(date(2025, 1, 1), date(2025, 1, 2))

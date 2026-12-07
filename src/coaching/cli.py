@@ -79,6 +79,11 @@ def parser() -> argparse.ArgumentParser:
     coros_select.add_argument("sport_type", type=int)
     sub.add_parser("coros-detail", help="fetch selected COROS activity details privately")
     sub.add_parser("coros-laps", help="fetch selected COROS lap data privately")
+    fit_fetch = sub.add_parser("coros-fetch-fit", help="fetch one selected COROS-provided FIT")
+    fit_fetch.add_argument("--url-delivery", action="store_true")
+    fit_fetch.add_argument(
+        "--approved-host", action="append", default=[], help="exact officially verified FIT host"
+    )
     coros_tools = sub.add_parser(
         "coros-tools", help="discover COROS tool schemas using stored authorization only"
     )
@@ -231,7 +236,13 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         print(json.dumps(output, sort_keys=True))
         return 0
-    if args.command in {"coros-activities", "coros-select", "coros-detail", "coros-laps"}:
+    if args.command in {
+        "coros-activities",
+        "coros-select",
+        "coros-detail",
+        "coros-laps",
+        "coros-fetch-fit",
+    }:
         from datetime import date
 
         from .coros_commands import CorosCommandError, CorosCommands
@@ -255,6 +266,12 @@ def main(argv: list[str] | None = None) -> int:
                 output = {"selected": True}
             elif args.command == "coros-detail":
                 output = commands.detail()
+            elif args.command == "coros-fetch-fit":
+                from .coros_fit import fetch_selected_fit
+
+                output = fetch_selected_fit(
+                    commands, allowed_hosts=args.approved_host, direct=not args.url_delivery
+                )
             else:
                 output = commands.laps()
         except (CorosCommandError, CorosConnectionError, ProcessLocked, ValueError) as exc:
@@ -348,9 +365,9 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"provider": args.provider, "enabled": args.command == "sync-enable"}))
         return 0
     if args.command == "sync-run-due":
-        # Provider jobs remain absent until their authorization and configuration
-        # are complete.
-        print(json.dumps(scheduler.run_due({}), sort_keys=True))
+        from .provider_jobs import provider_jobs
+
+        print(json.dumps(scheduler.run_due(provider_jobs(settings, store)), sort_keys=True))
         return 0
     return 1
 
