@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import http.client
 import ipaddress
 import os
@@ -10,8 +11,9 @@ import ssl
 import tempfile
 import time
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 from urllib.parse import urljoin, urlparse
 
 import fitdecode
@@ -175,14 +177,24 @@ def _iter_response_bytes(response: Any, deadline: float) -> Iterator[bytes]:
         raise DownloadError("FIT download read failed") from exc
 
 
-def _validate_fit(path: Path) -> None:
+def _validate_fit(path: Path | BinaryIO) -> None:
     """Consume every FIT frame so truncated/corrupt trailing data is rejected."""
     try:
-        with fitdecode.FitReader(path) as reader:
+        with fitdecode.FitReader(
+            path, check_crc=fitdecode.CrcCheck.RAISE, error_handling=fitdecode.ErrorHandling.RAISE,
+        ) as reader:
             for _frame in reader:
                 pass
-    except Exception as exc:
-        raise DownloadError("download is not a readable FIT file") from exc
+    except Exception:
+        raise DownloadError("download is not a readable FIT file") from None
+
+
+@dataclass(frozen=True, repr=False)
+class _DownloadReceipt:
+    request_url_sha256: str
+    final_url_sha256: str
+    sha256: str
+    size: int
 
 
 def download_fit(
@@ -198,7 +210,8 @@ def download_fit(
     total_timeout: float = 20.0,
     test_transport: httpx.MockTransport | None = None,
     client: object | None = None,
-) -> Path:
+    with_receipt: bool = False,
+) -> Path | _DownloadReceipt:
     """Download, fully validate, and atomically promote an approved FIT file.
 
     Production requests use no proxy, cookie jar, ambient environment settings, or
@@ -239,6 +252,8 @@ def download_fit(
                     continue
                 if response.status_code != 200:
                     raise DownloadError(f"FIT download returned {response.status_code}")
+                if response.headers.get("content-encoding", "identity").lower() != "identity":
+                    raise DownloadError("encoded FIT transfer is not supported")
                 try:
                     length_value = response.headers.get("content-length")
                     expected_length = int(length_value) if length_value is not None else None
@@ -254,12 +269,15 @@ def download_fit(
                 )
                 os.fchmod(fd, 0o600)
                 total = 0
+                digest = hashlib.sha256() if with_receipt else None
                 with os.fdopen(fd, "wb") as file:
                     for chunk in _iter_response_bytes(response, deadline):
                         total += len(chunk)
                         if total > max_bytes:
                             raise DownloadError("FIT download exceeds byte limit")
                         file.write(chunk)
+                        if digest is not None:
+                            digest.update(chunk)
                     file.flush()
                     os.fsync(file.fileno())
                 if expected_length is not None and total != expected_length:
@@ -268,6 +286,11 @@ def download_fit(
                 os.replace(temporary_name, destination)
                 temporary_name = None
                 destination.chmod(0o600)
+                if digest is not None:
+                    return _DownloadReceipt(
+                        hashlib.sha256(url.encode()).hexdigest(),
+                        hashlib.sha256(current_url.encode()).hexdigest(), digest.hexdigest(), total,
+                    )
                 return destination
             finally:
                 response.close()

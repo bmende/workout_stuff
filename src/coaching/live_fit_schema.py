@@ -119,3 +119,94 @@ BEGIN
     SELECT RAISE(ABORT, 'live FIT original metadata is immutable');
 END;
 """
+
+MIGRATION_5 = """
+CREATE TABLE live_fit_intents (
+    id INTEGER PRIMARY KEY CHECK (id>0),
+    source_record_id INTEGER NOT NULL REFERENCES source_records(id),
+    provider TEXT NOT NULL CHECK (provider='coros'),
+    label_id TEXT NOT NULL,
+    sport_type TEXT NOT NULL,
+    source_snapshot TEXT NOT NULL CHECK (length(source_snapshot)=64),
+    sha256 TEXT NOT NULL CHECK (length(sha256)=64),
+    bytes INTEGER NOT NULL CHECK (typeof(bytes)='integer' AND bytes BETWEEN 1 AND 50000000),
+    parser_version TEXT NOT NULL,
+    acquired_at TEXT NOT NULL,
+    tool TEXT NOT NULL CHECK (
+        tool IN ('downloadActivityFitFiles', 'queryActivityFitFileDownloadUrls')
+    ),
+    delivery_proof TEXT NOT NULL CHECK (delivery_proof IN ('base64-v1', 'approved-https-v1')),
+    response_sha256 TEXT NOT NULL CHECK (length(response_sha256)=64),
+    response_path TEXT NOT NULL,
+    request_sha256 TEXT NOT NULL CHECK (length(request_sha256)=64),
+    url_sha256 TEXT CHECK (length(url_sha256)=64),
+    final_url_sha256 TEXT CHECK (length(final_url_sha256)=64),
+    CHECK ((delivery_proof='base64-v1' AND url_sha256 IS NULL AND final_url_sha256 IS NULL)
+        OR (delivery_proof='approved-https-v1' AND url_sha256 IS NOT NULL
+            AND final_url_sha256 IS NOT NULL)),
+    UNIQUE (source_record_id, sha256, id)
+);
+CREATE INDEX live_fit_intents_source ON live_fit_intents(source_record_id);
+CREATE TABLE live_fit_intent_completions (
+    intent_id INTEGER PRIMARY KEY,
+    source_record_id INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    FOREIGN KEY (source_record_id, sha256, intent_id)
+        REFERENCES live_fit_intents(source_record_id, sha256, id),
+    FOREIGN KEY (source_record_id, sha256)
+        REFERENCES live_fit_source_file_relations(source_record_id, sha256)
+);
+CREATE TRIGGER live_fit_intent_insert_guard BEFORE INSERT ON live_fit_intents
+WHEN EXISTS (SELECT 1 FROM live_fit_intents WHERE id=NEW.id) OR NOT EXISTS (
+    SELECT 1 FROM source_records WHERE id=NEW.source_record_id AND provider=NEW.provider
+        AND external_id=NEW.label_id AND sport=NEW.sport_type
+)
+BEGIN
+    SELECT RAISE(ABORT, 'invalid or duplicate FIT intent');
+END;
+CREATE TRIGGER live_fit_intent_no_update BEFORE UPDATE ON live_fit_intents
+BEGIN
+    SELECT RAISE(ABORT, 'FIT intent is immutable');
+END;
+CREATE TRIGGER live_fit_intent_no_delete BEFORE DELETE ON live_fit_intents
+BEGIN
+    SELECT RAISE(ABORT, 'FIT intent is immutable');
+END;
+CREATE TRIGGER live_fit_intent_completion_no_replace BEFORE INSERT ON live_fit_intent_completions
+WHEN EXISTS (SELECT 1 FROM live_fit_intent_completions WHERE intent_id=NEW.intent_id)
+BEGIN
+    SELECT RAISE(ABORT, 'FIT intent completion is immutable');
+END;
+CREATE TRIGGER live_fit_intent_completion_no_update BEFORE UPDATE ON live_fit_intent_completions
+BEGIN
+    SELECT RAISE(ABORT, 'FIT intent completion is immutable');
+END;
+CREATE TRIGGER live_fit_intent_completion_no_delete BEFORE DELETE ON live_fit_intent_completions
+BEGIN
+    SELECT RAISE(ABORT, 'FIT intent completion is immutable');
+END;
+CREATE TRIGGER source_records_fit_intent_no_replace BEFORE INSERT ON source_records
+WHEN EXISTS (
+    SELECT 1 FROM source_records s JOIN live_fit_intents i ON i.source_record_id=s.id
+    WHERE (NEW.id<>-1 AND s.id=NEW.id)
+       OR (s.provider=NEW.provider AND s.external_id=NEW.external_id)
+)
+BEGIN
+    SELECT RAISE(ABORT, 'FIT intent source key is immutable');
+END;
+CREATE TRIGGER source_records_fit_intent_no_rekey BEFORE UPDATE ON source_records
+WHEN (OLD.id IS NOT NEW.id OR OLD.provider IS NOT NEW.provider
+       OR OLD.external_id IS NOT NEW.external_id)
+  AND EXISTS (
+    SELECT 1 FROM source_records s JOIN live_fit_intents i ON i.source_record_id=s.id
+    WHERE s.id IN (OLD.id, NEW.id) OR (s.provider=NEW.provider AND s.external_id=NEW.external_id)
+  )
+BEGIN
+    SELECT RAISE(ABORT, 'FIT intent source key is immutable');
+END;
+CREATE TRIGGER source_records_fit_intent_no_delete BEFORE DELETE ON source_records
+WHEN EXISTS (SELECT 1 FROM live_fit_intents WHERE source_record_id=OLD.id)
+BEGIN
+    SELECT RAISE(ABORT, 'FIT intent source key is immutable');
+END;
+"""

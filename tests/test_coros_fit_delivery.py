@@ -162,9 +162,9 @@ def test_approved_url_delivery_completes_with_matching_identity(live, monkeypatc
         requested.append(str(request.url))
         return httpx.Response(200, content=data)
 
-    def offline_download(value, path, hosts):
+    def offline_download(value, path, hosts, **options):
         return download_fit(value, path, hosts, resolver=public_resolver,
-                            test_transport=httpx.MockTransport(respond))
+                            test_transport=httpx.MockTransport(respond), **options)
 
     monkeypatch.setattr("coaching.coros_fit.download_fit", offline_download)
     options = {"direct": False, "allowed_hosts": {"files.example.test"}}

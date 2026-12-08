@@ -222,7 +222,11 @@ than 1. Queries have no 31-day cutoff. Explicit `strava sync` requires both date
 allows at most 31 days, and defaults to 20 activities per page and one page.
 Strava query output may contain private health/location data; do not share it
 publicly. See [acquisition progress](docs/acquisition-progress.md) for bounds and
-remaining limitations.
+remaining limitations. After an interrupted COROS FIT import, an operator can call
+`coaching.live_fit.recover_fit_intents(store)` on a migrated local store. This
+bounded Python API makes no provider requests and never associates files without
+committed delivery evidence. See the [recovery protocol](docs/acquisition-and-matching-plan.md#schema-5-explicit-bounded-coros-fit-crash-recovery)
+for pagination, retry behavior, and storage assumptions.
 
 The service modules implement provider authorization state validation, atomic
 rotating-token storage, read-only Strava API access, COROS MCP schema discovery,

@@ -105,12 +105,56 @@ without creating a relation. Retained conflicting source evidence blocks live
 completion. The local FIT file and database checks assume trusted parent directories
 and cooperative writers, not protection against a privileged or same-user actor.
 
-Explicit bounded crash recovery is still pending under L2. A failure after file
-promotion can leave unassociated bytes; this writer does not infer an association
-from them or from a retained response alone. Retrying with a freshly verified
-provider payload can reuse identical secure bytes. A recovery path would require
-an immutable intent committed before promotion, with exact source, response and
-payload proof; unknown bytes are inventory-only.
+### Schema 5: explicit, bounded COROS FIT crash recovery
+
+Schema 5 adds immutable intents and separate immutable completions; migration does
+not backfill intents or read files. Manual and scheduled retrieval both commit an
+intent in a separate Store transaction before publishing bytes. An intent records
+the selected source row, provider, pair, and source snapshot (saved summary and fetch
+time), saved response and request digests, exact FIT size and digest, acquisition time,
+and strict validator/parser version. Embedded payloads are decoded from the saved
+response. For approved HTTPS delivery, a receipt from the guarded downloader binds
+the selected and final URL digests to the bytes hashed as they arrived; the writer
+checks the snapshot against that receipt. This is trusted local retrieval evidence,
+not a provider signature. Encoded HTTP transfers are not accepted. No SQLite
+transaction spans downloading or FIT parsing.
+
+For an already migrated store, call
+`coaching.live_fit.recover_fit_intents(store, limit=5, cursor=0)` explicitly, without
+holding the writer lock. It acquires the lock itself and never contacts a provider.
+Pages handle at most 20 intents, with a cap of 50 MB per FIT and 68 MB per saved
+response. Continue with `next_cursor` until it is `None`; start again at zero to
+retry unresolved intents. Outcomes contain a local intent ID, status, and optional
+reason code, not provider values, URLs, digests, or paths. An `already_complete`
+outcome reports a committed completion, not a fresh file integrity check.
+
+Pending intents are rechecked against the saved request and delivery, the current
+source snapshot and retained conflicts/quarantine, and an owner-only no-follow FIT
+snapshot with the recorded digest, size, and strict full-file parser result. A
+missing or damaged file, changed evidence, or unavailable parser leaves the intent
+unresolved. Even a byte-identical summary refresh invalidates the pending source
+snapshot if it changes `fetched_at`. A parser upgrade that changes the recorded
+version also blocks recovery. Run recovery before refreshing summaries or upgrading
+the parser; if the snapshot or version no longer matches, use a fresh verified FIT
+fetch instead. An original row for another digest that claims the exact destination
+path leaves only that intent unresolved (`invalid_original_metadata`). Recovery does
+not reconstruct missing files from saved responses or look for temporary stages.
+Namespace/database safety failures abort the page;
+earlier intents may already have committed. A new retrieval can reuse verified
+bytes, but never replaces an existing digest entry. Original metadata, acquisition,
+source-file relation and intent completion commit atomically; no canonical link is
+created. Bytes without a valid intent are never associated, registered, or deleted
+by recovery. A separate bounded read-only orphan inventory API remains pending.
+
+The writer uses SQLite WAL with `synchronous=FULL` for both commits, syncs response
+storage before intent commit, and syncs the FIT and containing directory before
+completion. No end-to-end power-loss guarantee is claimed: SQLite, the filesystem,
+and the underlying storage must honor those operations. File descriptors stay open
+through commit; file, directory and database names are rechecked at transaction
+boundaries, not atomically bound to SQLite or its WAL. Keep ancestors trusted and
+the namespace stable, and use cooperative writers. These checks do not protect
+against an actor who can swap and restore entries between checks or change them
+later as the owner or a privileged user.
 
 ## 2. One durable acquisition service
 

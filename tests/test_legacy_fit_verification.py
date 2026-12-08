@@ -96,7 +96,7 @@ def test_v3_to_v4_preserves_verified_legacy_evidence(tmp_path, monkeypatch):
     before = _snapshot(store, *legacy_tables)
     assert [row[0] for row in _snapshot(store, "schema_migrations")[0]] == [1, 2, 3]
     store.migrate()
-    assert [row[0] for row in _snapshot(store, "schema_migrations")[0]] == [1, 2, 3, 4]
+    assert [row[0] for row in _snapshot(store, "schema_migrations")[0]] == [1, 2, 3, 4, 5]
     assert _snapshot(store, *legacy_tables) == before
     assert _snapshot(store, "live_fit_acquisitions", "live_fit_source_file_relations") == [[], []]
     assert verify(store).outcomes[0].status == "already_verified"

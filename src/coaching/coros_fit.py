@@ -13,8 +13,16 @@ from pathlib import Path
 from .coros_commands import _LOCK, CorosCommandError
 from .downloads import download_fit
 from .fit import MAX_FIT_BYTES
-from .legacy_fit import _DIR_FLAGS, _private_directory
-from .live_fit import LiveFitError, checked_source, commit_live_fit, fit_namespace
+from .legacy_fit import _Unresolved
+from .live_fit import (
+    LiveFitError,
+    _directory,
+    _json_hash,
+    _snapshot,
+    checked_source,
+    commit_live_fit,
+    fit_namespace,
+)
 
 _DELIVERY_ERROR = "FIT delivery format unavailable or ambiguous; private response review required"
 _FIT_MIME_TYPES = {"application/octet-stream", "application/vnd.ant.fit", "application/fit"}
@@ -84,8 +92,12 @@ def _private_bytes(dir_fd, name, limit):
     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
     with os.fdopen(fd, "rb") as handle:
         info = os.fstat(fd)
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                or info.st_mode & 0o077 or not 0 < info.st_size <= limit):
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_mode & 0o077
+            or not 0 < info.st_size <= limit
+        ):
             raise LiveFitError("COROS FIT input is unsafe or exceeds byte limit")
         data = handle.read(info.st_size + 1)
         if len(data) != info.st_size:
@@ -93,41 +105,57 @@ def _private_bytes(dir_fd, name, limit):
         return data
 
 
-def _response(namespace, provenance, tool, pair):
+def _response(raw, provenance, tool, pair, files):
     path, digest = provenance["path"], provenance["sha256"]
-    match = re.fullmatch(r"raw/coros-mcp/(-?\d+-" + tool + r"-([a-f0-9]{16})\.json)", path)
+    if (
+        tool not in ("downloadActivityFitFiles", "queryActivityFitFileDownloadUrls")
+        or not isinstance(path, str)
+        or not isinstance(digest, str)
+    ):
+        raise _Unresolved("invalid_response_reference")
+    match = re.fullmatch(r"raw/coros-mcp/(-?\d{1,20}-" + tool + r"-([a-f0-9]{16})\.json)", path)
     if not match or not re.fullmatch(r"[a-f0-9]{64}", digest) or match[2] != digest[:16]:
-        raise LiveFitError("invalid private FIT response reference")
-    with ExitStack() as dirs:
-        fd = namespace.data_fd
-        for component in ("raw", "coros-mcp"):
-            fd = os.open(component, _DIR_FLAGS, dir_fd=fd)
-            dirs.callback(os.close, fd)
-            _private_directory(fd)
-        encoded = _private_bytes(fd, match[1], 68_000_000)
+        raise _Unresolved("invalid_response_reference")
+    directory = _directory(raw, "coros-mcp", files, missing="missing_response")
+    try:
+        encoded, pin = _snapshot(directory, match[1], 68_000_000, files)
+    except _Unresolved as exc:
+        raise _Unresolved("response_" + str(exc)) from None
     if hashlib.sha256(encoded).hexdigest() != digest:
-        raise LiveFitError("private FIT response integrity check failed")
+        raise _Unresolved("response_digest_mismatch")
     try:
         saved = json.loads(encoded)
         arguments = saved["arguments"]
-        if (saved["tool"] != tool or not isinstance(arguments, dict)
-                or arguments.get("labelId") != pair["labelId"]
-                or type(arguments.get("sportType")) is not int
-                or arguments["sportType"] != pair["sportType"]):
+        if (
+            saved["tool"] != tool
+            or not isinstance(arguments, dict)
+            or arguments.get("labelId") != pair["labelId"]
+            or type(arguments.get("sportType")) is not int
+            or arguments["sportType"] != pair["sportType"]
+            or set(arguments) - {"labelId", "sportType", "limit"}
+            or (
+                "limit" in arguments
+                and (type(arguments["limit"]) is not int or arguments["limit"] != 1)
+            )
+        ):
             raise ValueError
-        return saved["response"]
+        envelope = saved["response"]
     except (KeyError, TypeError, ValueError, RecursionError):
-        raise LiveFitError("private FIT response request identity could not be verified") from None
+        raise _Unresolved("invalid_response_request") from None
+    kind, value = _delivery(envelope, pair)
+    return kind, value, _json_hash(arguments), pin
 
 
-def _fit_bytes(commands, kind, value, allowed_hosts):
-    if kind == "blob":
-        if len(value) > 67_000_000:
-            raise CorosCommandError("embedded FIT exceeds byte limit")
-        try:
-            return base64.b64decode(value, validate=True)
-        except ValueError:
-            raise CorosCommandError("invalid embedded FIT encoding") from None
+def _embedded(value):
+    if len(value) > ((MAX_FIT_BYTES + 2) // 3) * 4:
+        raise _Unresolved("invalid_embedded_size")
+    try:
+        return base64.b64decode(value, validate=True)
+    except ValueError:
+        raise _Unresolved("invalid_embedded_encoding") from None
+
+
+def _retrieve(commands, value, allowed_hosts):
     if not allowed_hosts:
         raise CorosCommandError("FIT download host not verified; explicit approved hosts required")
     with ExitStack() as dirs:
@@ -136,9 +164,9 @@ def _fit_bytes(commands, kind, value, allowed_hosts):
         _open_data_directory(commands.data_dir / "tmp", dirs)
         with tempfile.TemporaryDirectory(dir=commands.data_dir / "tmp") as directory:
             candidate = Path(directory) / "provider.fit"
-            download_fit(value, candidate, set(allowed_hosts))
+            receipt = download_fit(value, candidate, set(allowed_hosts), with_receipt=True)
             fd = _open_data_directory(candidate.parent, dirs)
-            return _private_bytes(fd, candidate.name, MAX_FIT_BYTES)
+            return _private_bytes(fd, candidate.name, MAX_FIT_BYTES), receipt
 
 
 def fetch_selected_fit(commands, *, allowed_hosts=frozenset(), direct=True):
@@ -151,16 +179,17 @@ def fetch_selected_fit(commands, *, allowed_hosts=frozenset(), direct=True):
             pair = commands._selected()
             with fit_namespace(commands) as namespace:
                 with namespace.connection() as db:
-                    source_id = checked_source(db, pair)
+                    source = checked_source(db, pair, snapshot=True)
                 result = commands.fit(tool=tool)
                 if result["status"] == "already_downloaded":
                     return result
-                provenance = result["provenance"]
-                kind, value = _delivery(_response(namespace, provenance, tool, pair), pair)
-                data = _fit_bytes(commands, kind, value, allowed_hosts)
                 digest, size = commit_live_fit(
-                    namespace, pair, source_id, data, tool=tool, delivery=kind,
-                    provenance=provenance,
+                    namespace,
+                    pair,
+                    source,
+                    tool=tool,
+                    provenance=result["provenance"],
+                    retrieve=lambda value: _retrieve(commands, value, allowed_hosts),
                 )
             return {
                 "source": pair,

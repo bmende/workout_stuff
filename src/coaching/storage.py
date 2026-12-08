@@ -21,10 +21,10 @@ from .acquisition_storage import (
     record_component,
 )
 from .fit_storage import MIGRATION_3
-from .live_fit_schema import MIGRATION_4
+from .live_fit_schema import MIGRATION_4, MIGRATION_5
 from .sqlite_ids import next_positive_rowid_sql
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 INVENTORY_DEFAULT_LIMIT = 20
 INVENTORY_MAX_LIMIT = 100
 _MAX_SQLITE_INTEGER = (1 << 63) - 1
@@ -77,7 +77,7 @@ CREATE TABLE IF NOT EXISTS sync_attempts (
     enabled INTEGER NOT NULL DEFAULT 0
 );
 """
-_MIGRATIONS = {1: _MIGRATION_1, 2: MIGRATION_2, 3: MIGRATION_3, 4: MIGRATION_4}
+_MIGRATIONS = {1: _MIGRATION_1, 2: MIGRATION_2, 3: MIGRATION_3, 4: MIGRATION_4, 5: MIGRATION_5}
 
 
 def utc_now() -> str:

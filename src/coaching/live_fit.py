@@ -2,13 +2,16 @@
 
 import hashlib
 import io
+import json
 import os
 import secrets
 import sqlite3
 from contextlib import ExitStack, contextmanager
-from importlib.metadata import version
+from dataclasses import dataclass
+from importlib.metadata import PackageNotFoundError, version
+from pathlib import Path
 
-from .downloads import _validate_fit
+from .downloads import DownloadError, _DownloadReceipt, _validate_fit
 from .fit import MAX_FIT_BYTES
 from .legacy_fit import (
     _DIGEST,
@@ -21,10 +24,12 @@ from .legacy_fit import (
     _open_data_directory,
     _private_db,
     _private_directory,
+    _stamp,
     _unchanged,
     _Unresolved,
     _verify_file,
 )
+from .locks import ProcessLocked, exclusive_lock
 from .sqlite_ids import next_positive_rowid_sql
 from .storage import utc_now
 
@@ -34,15 +39,18 @@ class LiveFitError(ValueError):
 
 
 @contextmanager
-def fit_namespace(commands):
+def _namespace(store, directory, *, lock=False):
     with ExitStack() as stack:
         try:
-            store = commands.store
-            data_fd = _open_data_directory(commands.data_dir, stack)
-            if store.path.parent.absolute() != commands.data_dir.absolute():
+            data_fd = _open_data_directory(directory, stack)
+            if store.path.parent.absolute() != directory.absolute():
                 raise _Unresolved("database_directory_mismatch")
+            if lock:
+                stack.enter_context(exclusive_lock(Path(".writer.lock"), dir_fd=data_fd))
             fd = os.open(
-                store.path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=data_fd,
+                store.path.name,
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                dir_fd=data_fd,
             )
             stack.callback(os.close, fd)
             if not _private_db(os.fstat(fd)):
@@ -51,31 +59,51 @@ def fit_namespace(commands):
             namespace.check()
             yield namespace
             namespace.check()
+        except ProcessLocked as exc:
+            raise ProcessLocked(str(exc)) from None
         except (OSError, sqlite3.DatabaseError, LegacyFitStorageError, _Unresolved):
             raise LiveFitError(
                 "COROS FIT storage or retained identity could not be verified"
             ) from None
 
 
-def checked_source(db, pair):
+def fit_namespace(commands):
+    return _namespace(commands.store, commands.data_dir)
+
+
+def checked_source(db, pair, *, snapshot=False):
     label, sport = pair["labelId"], str(pair["sportType"])
     row = db.execute(
-        """SELECT id, sport, CASE WHEN length(CAST(raw_json AS BLOB))<=? THEN raw_json END
-           FROM source_records WHERE provider='coros' AND external_id=?""", (_MAX_JSON, label),
+        """SELECT id, sport, CASE WHEN length(CAST(raw_json AS BLOB))<=? THEN raw_json END,
+                  CASE WHEN length(CAST(fetched_at AS BLOB))<=128 THEN fetched_at END
+           FROM source_records WHERE provider='coros' AND external_id=?""",
+        (_MAX_JSON, label),
     ).fetchone()
     if row is None or row[1] != sport:
         raise _Unresolved("source_identity_mismatch")
     raw = _object(row[2], "malformed_source")
-    if (raw.get("labelId") != label or type(raw.get("sportType")) is not int
-            or str(raw["sportType"]) != sport):
+    if (
+        raw.get("labelId") != label
+        or type(raw.get("sportType")) is not int
+        or str(raw["sportType"]) != sport
+    ):
         raise _Unresolved("source_identity_mismatch")
     _check_retained_identity(db, row[0], label, sport)
-    return row[0]
+    if not snapshot:
+        return row[0]
+    if not isinstance(row[3], str) or not row[3].strip():
+        raise _Unresolved("malformed_source_timestamp")
+    return row[0], _json_hash([row[2], row[3]])
 
 
 def _original_matches(row, name, size):
-    return (row[0] in ("coros_provided_fit", "local_fit") and row[1] == f"raw/{name}"
-            and type(row[2]) is int and row[2] == size and 0 < size <= MAX_FIT_BYTES)
+    return (
+        row[0] in ("coros_provided_fit", "local_fit")
+        and row[1] == f"raw/{name}"
+        and type(row[2]) is int
+        and row[2] == size
+        and 0 < size <= MAX_FIT_BYTES
+    )
 
 
 def verified_completion(commands, pair):
@@ -113,89 +141,416 @@ def verified_completion(commands, pair):
     return False
 
 
-def _promote(namespace, name, data):
+def _promote(raw, name, data):
     """Publish a complete file, without replacing a pre-existing digest pathname."""
-    with ExitStack() as files:
-        raw_fd = os.open("raw", _DIR_FLAGS, dir_fd=namespace.data_fd)
-        files.callback(os.close, raw_fd)
-        _private_directory(raw_fd)
+    raw.check()
+    raw_fd = raw.fd
+    try:
+        os.stat(name, dir_fd=raw_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        temporary = f".fit-{secrets.token_hex(16)}.tmp"
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=raw_fd)
         try:
-            os.stat(name, dir_fd=raw_fd, follow_symlinks=False)
-        except FileNotFoundError:
-            temporary = f".fit-{secrets.token_hex(16)}.tmp"
-            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=raw_fd)
+            with os.fdopen(fd, "wb") as output:
+                output.write(data)
+                output.flush()
+                os.fsync(output.fileno())
             try:
-                with os.fdopen(fd, "wb") as output:
-                    output.write(data)
-                    output.flush()
-                    os.fsync(output.fileno())
-                try:
-                    os.link(temporary, name, src_dir_fd=raw_fd, dst_dir_fd=raw_fd)
-                except FileExistsError:
-                    pass  # The caller verifies the existing entry before committing.
-            finally:
-                os.unlink(temporary, dir_fd=raw_fd)
-            os.fsync(raw_fd)
+                os.link(temporary, name, src_dir_fd=raw_fd, dst_dir_fd=raw_fd)
+            except FileExistsError:
+                pass  # The caller verifies the existing entry before committing.
+        finally:
+            os.unlink(temporary, dir_fd=raw_fd)
+        os.fsync(raw_fd)
+    raw.check()
 
 
-def commit_live_fit(namespace, pair, source_id, data, *, tool, delivery, provenance):
-    """Validate one byte snapshot, then commit original metadata, evidence and relation.
-
-    A failed commit may leave unassociated bytes, never a completion record.
-    """
-    size = len(data)
-    if not 0 < size <= MAX_FIT_BYTES:
-        raise LiveFitError("COROS FIT payload is empty or exceeds byte limit")
-    _validate_fit(io.BytesIO(data))
-    digest = hashlib.sha256(data).hexdigest()
+def _complete(namespace, pair, intent, fit_pin, response_pin):
+    source_id, digest, size = (intent[k] for k in ("source_record_id", "sha256", "bytes"))
     name = f"{digest}.fit"
-    parser = "fitdecode==" + version("fitdecode")
-    _promote(namespace, name, data)
-    with ExitStack() as files:
-        verified = _verify_file(namespace.data_fd, name, size, digest, files)
-        with namespace.connection() as db:
-            db.execute("BEGIN IMMEDIATE")
-            if checked_source(db, pair) != source_id:
-                raise _Unresolved("source_identity_changed")
-            original = db.execute(
-                "SELECT source, relative_path, bytes FROM original_files WHERE sha256=?", (digest,),
-            ).fetchone()
-            now = utc_now()
-            if original is None:
-                db.execute(
-                    f"""INSERT INTO original_files
-                       (rowid, sha256, relative_path, source, acquired_at, parser_version, bytes)
-                       VALUES ({next_positive_rowid_sql('original_files')}, ?, ?, ?, ?, ?, ?)""",
-                    (digest, f"raw/{name}", "coros_provided_fit", now, parser, size),
-                )
-            elif not _original_matches(original, name, size):
+    parser, tool = intent["parser_version"], intent["tool"]
+    delivery = "blob" if intent["delivery_proof"] == "base64-v1" else "url"
+    provenance = {"sha256": intent["response_sha256"], "path": intent["response_path"]}
+    os.fsync(fit_pin.fd)
+    os.fsync(fit_pin.directory.fd)
+    with namespace.connection() as db:
+        db.execute("PRAGMA synchronous=FULL")
+        db.execute("BEGIN IMMEDIATE")
+        if _intent(db, intent["id"]) != intent:
+            raise LiveFitError("COROS FIT intent changed")
+        if checked_source(db, pair, snapshot=True) != (source_id, intent["source_snapshot"]):
+            raise _Unresolved("source_identity_changed")
+        original = db.execute(
+            "SELECT source, relative_path, bytes FROM original_files WHERE sha256=?",
+            (digest,),
+        ).fetchone()
+        now = utc_now()
+        if original is None:
+            # The path is unique independently of the digest. Check under the write
+            # transaction so a conflicting row is an unresolved intent, not a page failure.
+            if db.execute(
+                "SELECT 1 FROM original_files WHERE relative_path=?", (f"raw/{name}",),
+            ).fetchone() is not None:
                 raise _Unresolved("invalid_original_metadata")
-            key = (source_id, digest)
-            acquisition = db.execute(
-                "SELECT id, label_id, sport_type FROM live_fit_acquisitions "
-                "WHERE source_record_id=? AND sha256=?", key,
-            ).fetchone()
-            label, sport = pair["labelId"], str(pair["sportType"])
-            if acquisition is None:
-                acquisition_id = db.execute(
-                    """INSERT INTO live_fit_acquisitions
+            db.execute(
+                f"""INSERT INTO original_files
+                       (rowid, sha256, relative_path, source, acquired_at, parser_version, bytes)
+                       VALUES ({next_positive_rowid_sql("original_files")}, ?, ?, ?, ?, ?, ?)""",
+                (digest, f"raw/{name}", "coros_provided_fit", intent["acquired_at"], parser, size),
+            )
+        elif not _original_matches(original, name, size):
+            raise _Unresolved("invalid_original_metadata")
+        key = (source_id, digest)
+        acquisition = db.execute(
+            "SELECT id, label_id, sport_type FROM live_fit_acquisitions "
+            "WHERE source_record_id=? AND sha256=?",
+            key,
+        ).fetchone()
+        label, sport = pair["labelId"], str(pair["sportType"])
+        if acquisition is None:
+            acquisition_id = db.execute(
+                """INSERT INTO live_fit_acquisitions
                        (source_record_id, sha256, label_id, sport_type, verified_at, parser_version,
                         tool, delivery, response_sha256, response_path)
                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (*key, label, sport, now, parser, tool, delivery,
-                     provenance["sha256"], provenance["path"]),
-                ).lastrowid
-            else:
-                acquisition_id = acquisition[0]
-                if (acquisition[1], acquisition[2]) != (label, sport):
-                    raise _Unresolved("source_identity_changed")
-            db.execute(
-                """INSERT INTO live_fit_source_file_relations
+                (
+                    *key,
+                    label,
+                    sport,
+                    now,
+                    parser,
+                    tool,
+                    delivery,
+                    provenance["sha256"],
+                    provenance["path"],
+                ),
+            ).lastrowid
+        else:
+            acquisition_id = acquisition[0]
+            if (acquisition[1], acquisition[2]) != (label, sport):
+                raise _Unresolved("source_identity_changed")
+        db.execute(
+            """INSERT INTO live_fit_source_file_relations
                    (source_record_id, sha256, acquisition_id)
                    SELECT ?, ?, ? WHERE NOT EXISTS (
                        SELECT 1 FROM live_fit_source_file_relations
                        WHERE source_record_id=? AND sha256=?
-                   )""", (*key, acquisition_id, *key),
-            )
-            _unchanged(*verified)
+                   )""",
+            (*key, acquisition_id, *key),
+        )
+        db.execute(
+            "INSERT INTO live_fit_intent_completions VALUES (?, ?, ?)",
+            (intent["id"], *key),
+        )
+        _checkpoint("during_completion")
+        fit_pin.check()
+        response_pin.check()
+    _checkpoint("after_completion_commit")
+
+
+def _hash(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def _json_hash(value):
+    return _hash(json.dumps(value, sort_keys=True, separators=(",", ":")).encode())
+
+
+@dataclass(frozen=True, repr=False)
+class _Directory:
+    parent: object
+    name: str
+    fd: int
+
+    @property
+    def parent_fd(self):
+        return self.parent.fd if isinstance(self.parent, _Directory) else self.parent
+
+    def check(self):
+        if isinstance(self.parent, _Directory):
+            self.parent.check()
+        try:
+            _private_directory(self.fd)
+            entry = os.stat(self.name, dir_fd=self.parent_fd, follow_symlinks=False)
+            if os.path.samestat(os.fstat(self.fd), entry):
+                return
+        except (OSError, _Unresolved):
+            pass
+        raise LiveFitError("COROS FIT directory changed or is unsafe")
+
+
+def _directory(parent, name, files, *, missing=None):
+    parent_fd = parent.fd if isinstance(parent, _Directory) else parent
+    try:
+        fd = os.open(name, _DIR_FLAGS, dir_fd=parent_fd)
+    except FileNotFoundError:
+        if isinstance(parent, _Directory):
+            parent.check()
+        if missing:
+            raise _Unresolved(missing) from None
+        raise LiveFitError("COROS FIT directory missing") from None
+    except OSError:
+        raise LiveFitError("COROS FIT directory is unsafe") from None
+    files.callback(os.close, fd)
+    directory = _Directory(parent, name, fd)
+    directory.check()
+    return directory
+
+
+@dataclass(frozen=True, repr=False)
+class _PinnedFile:
+    directory: _Directory
+    name: str
+    fd: int
+    before: os.stat_result
+
+    def check(self):
+        self.directory.check()
+        try:
+            entry = os.stat(self.name, dir_fd=self.directory.fd, follow_symlinks=False)
+            if _stamp(self.before) == _stamp(os.fstat(self.fd)) == _stamp(entry):
+                return
+        except OSError:
+            pass
+        raise _Unresolved("file_changed")
+
+
+def _snapshot(directory, name, limit, files, *, size=None):
+    directory.check()
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory.fd)
+        files.callback(os.close, fd)
+        info = os.fstat(fd)
+        if not _private_db(info):
+            raise _Unresolved("unsafe_file")
+        if not 0 < info.st_size <= limit or (size is not None and size != info.st_size):
+            raise _Unresolved("size_mismatch")
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            data = handle.read(info.st_size)
+        pin = _PinnedFile(directory, name, fd, info)
+        pin.check()
+        if len(data) != info.st_size:
+            raise _Unresolved("file_changed")
+        return data, pin
+    except FileNotFoundError:
+        directory.check()
+        raise _Unresolved("missing_file") from None
+    except OSError:
+        directory.check()
+        raise _Unresolved("unsafe_file") from None
+
+
+def _parser_version():
+    try:
+        return "strict-fit-v1/fitdecode==" + version("fitdecode")
+    except PackageNotFoundError:
+        raise _Unresolved("parser_unavailable") from None
+
+
+def _parse(data):
+    try:
+        _validate_fit(io.BytesIO(data))
+    except DownloadError:
+        raise _Unresolved("invalid_fit") from None
+
+
+def _checkpoint(stage):
+    """Crash injection seam; no callback or automatic recovery in production."""
+
+
+def _intent(db, intent_id):
+    return db.execute("SELECT * FROM live_fit_intents WHERE id=?", (intent_id,)).fetchone()
+
+
+def _verified_fit(raw, intent, files):
+    digest = intent["sha256"]
+    data, pin = _snapshot(raw, f"{digest}.fit", MAX_FIT_BYTES, files, size=intent["bytes"])
+    if _hash(data) != digest:
+        raise _Unresolved("digest_mismatch")
+    return data, pin
+
+
+def commit_live_fit(namespace, pair, source, *, tool, provenance, retrieve):
+    """Prove delivery, commit intent on an owned connection, then promote and complete."""
+    from .coros_fit import _embedded, _response
+
+    with ExitStack() as files:
+        raw = _directory(namespace.data_fd, "raw", files)
+        kind, value, request_digest, response_pin = _response(raw, provenance, tool, pair, files)
+        url_digest = final_url_digest = None
+        if kind == "blob":
+            data = _embedded(value)
+            proof = "base64-v1"
+        else:
+            data, receipt = retrieve(value)
+            proof = "approved-https-v1"
+            url_digest = _hash(value.encode())
+            if (
+                not isinstance(receipt, _DownloadReceipt)
+                or receipt.request_url_sha256 != url_digest
+                or receipt.size != len(data)
+                or receipt.sha256 != _hash(data)
+                or not _DIGEST.fullmatch(receipt.final_url_sha256)
+            ):
+                raise _Unresolved("invalid_retrieval_receipt")
+            final_url_digest = receipt.final_url_sha256
+        size = len(data)
+        if not 0 < size <= MAX_FIT_BYTES:
+            raise _Unresolved("invalid_fit_size")
+        parser = _parser_version()
+        _validate_fit(io.BytesIO(data))
+        digest = _hash(data)
+        os.fsync(response_pin.fd)
+        os.fsync(response_pin.directory.fd)
+        os.fsync(raw.fd)
+        os.fsync(namespace.data_fd)
+        # A separate Store connection commits before publication; no caller savepoint.
+        with namespace.connection() as db:
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("BEGIN IMMEDIATE")
+            if checked_source(db, pair, snapshot=True) != source:
+                raise _Unresolved("source_identity_changed")
+            intent_id = db.execute(
+                """INSERT INTO live_fit_intents
+                   (source_record_id, provider, label_id, sport_type, source_snapshot,
+                    sha256, bytes, parser_version, acquired_at, tool, delivery_proof,
+                    response_sha256, response_path, request_sha256, url_sha256, final_url_sha256)
+                   VALUES (?, 'coros', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    source[0],
+                    pair["labelId"],
+                    str(pair["sportType"]),
+                    source[1],
+                    digest,
+                    size,
+                    parser,
+                    utc_now(),
+                    tool,
+                    proof,
+                    provenance["sha256"],
+                    provenance["path"],
+                    request_digest,
+                    url_digest,
+                    final_url_digest,
+                ),
+            ).lastrowid
+            intent = _intent(db, intent_id)
+            _checkpoint("before_intent_commit")
+            response_pin.check()
+        _checkpoint("after_intent_commit")
+        namespace.check()
+        raw.check()
+        _promote(raw, f"{digest}.fit", data)
+        _checkpoint("after_promotion")
+        del data, value
+        _, fit_pin = _verified_fit(raw, intent, files)
+        _complete(namespace, pair, intent, fit_pin, response_pin)
     return digest, size
+
+
+@dataclass(frozen=True)
+class FitRecoveryOutcome:
+    intent_id: int
+    status: str
+    reason: str | None = None
+
+
+@dataclass(frozen=True)
+class FitRecoveryPage:
+    outcomes: tuple[FitRecoveryOutcome, ...]
+    next_cursor: int | None
+
+
+def _recover_one(namespace, raw, intent_id):
+    from .coros_commands import CorosCommandError
+    from .coros_fit import _embedded, _response
+
+    try:
+        with namespace.connection() as db:
+            intent = _intent(db, intent_id)
+            if intent is None:
+                raise LiveFitError("COROS FIT intent disappeared")
+            if db.execute(
+                "SELECT 1 FROM live_fit_intent_completions WHERE intent_id=?", (intent_id,)
+            ).fetchone():
+                return FitRecoveryOutcome(intent_id, "already_complete")
+        if intent["parser_version"] != _parser_version():
+            raise _Unresolved("parser_version_mismatch")
+        if (
+            not isinstance(intent["sha256"], str)
+            or not _DIGEST.fullmatch(intent["sha256"])
+            or type(intent["bytes"]) is not int
+            or not 0 < intent["bytes"] <= MAX_FIT_BYTES
+            or intent["provider"] != "coros"
+            or not isinstance(intent["label_id"], str)
+            or not isinstance(intent["acquired_at"], str)
+            or not intent["acquired_at"].strip()
+        ):
+            raise _Unresolved("invalid_intent")
+        try:
+            sport = int(intent["sport_type"])
+            if str(sport) != intent["sport_type"]:
+                raise ValueError
+        except (TypeError, ValueError):
+            raise _Unresolved("invalid_intent") from None
+        pair = {"labelId": intent["label_id"], "sportType": sport}
+        provenance = {"path": intent["response_path"], "sha256": intent["response_sha256"]}
+        with ExitStack() as files:
+            try:
+                kind, value, request_digest, response_pin = _response(
+                    raw,
+                    provenance,
+                    intent["tool"],
+                    pair,
+                    files,
+                )
+            except CorosCommandError:
+                raise _Unresolved("invalid_response_delivery") from None
+            if request_digest != intent["request_sha256"]:
+                raise _Unresolved("response_request_mismatch")
+            if kind == "blob" and intent["delivery_proof"] == "base64-v1":
+                delivered = _embedded(value)
+                if len(delivered) != intent["bytes"] or _hash(delivered) != intent["sha256"]:
+                    raise _Unresolved("embedded_payload_mismatch")
+                del delivered
+            elif kind == "url" and intent["delivery_proof"] == "approved-https-v1":
+                if (
+                    _hash(value.encode(errors="surrogatepass")) != intent["url_sha256"]
+                    or not isinstance(intent["final_url_sha256"], str)
+                    or not _DIGEST.fullmatch(intent["final_url_sha256"])
+                ):
+                    raise _Unresolved("url_receipt_mismatch")
+            else:
+                raise _Unresolved("delivery_proof_mismatch")
+            del value
+            data, fit_pin = _verified_fit(raw, intent, files)
+            _parse(data)
+            _complete(namespace, pair, intent, fit_pin, response_pin)
+        return FitRecoveryOutcome(intent_id, "recovered")
+    except _Unresolved as exc:
+        return FitRecoveryOutcome(intent_id, "unresolved", str(exc))
+
+
+def recover_fit_intents(store, *, limit=5, cursor=0) -> FitRecoveryPage:
+    """Explicit offline recovery for a migrated Store. Do not hold its writer lock."""
+    if type(limit) is not int or not 1 <= limit <= 20:
+        raise ValueError("invalid FIT recovery limit")
+    if type(cursor) is not int or not 0 <= cursor <= (1 << 63) - 1:
+        raise ValueError("invalid FIT recovery cursor")
+    with _namespace(store, store.path.parent, lock=True) as namespace, ExitStack() as files:
+        with namespace.connection() as db:
+            if db.execute("SELECT 1 FROM schema_migrations WHERE version=5").fetchone() is None:
+                raise LiveFitError("FIT recovery requires schema 5")
+            ids = [
+                row[0]
+                for row in db.execute(
+                    "SELECT id FROM live_fit_intents WHERE id>? ORDER BY id LIMIT ?",
+                    (cursor, limit + 1),
+                )
+            ]
+        if not ids:
+            return FitRecoveryPage((), None)
+        raw = _directory(namespace.data_fd, "raw", files)
+        outcomes = tuple(_recover_one(namespace, raw, intent_id) for intent_id in ids[:limit])
+        raw.check()
+        return FitRecoveryPage(outcomes, ids[limit - 1] if len(ids) > limit else None)

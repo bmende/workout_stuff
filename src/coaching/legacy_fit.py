@@ -180,6 +180,11 @@ def _check_conflicts(db: sqlite3.Connection, source_id: int, label: str, sport: 
         raise _Unresolved("malformed_retained_identity")
     if any((pair := _split_key(row[0])) and pair[0] == label and pair[1] != sport for row in keys):
         raise _Unresolved("conflicting_sports")
+    _check_retained_identity(db, source_id, label, sport)
+
+
+def _check_retained_identity(db: sqlite3.Connection, source_id: int, label: str, sport: str):
+    """Check retained provider evidence independently of the legacy marker."""
     for claimed_source, claimed_sport, valid in _bounded_evidence(
         db, """SELECT a.source_record_id, o.sport_type,
                       typeof(o.sport_type)='null' OR typeof(o.sport_type)='text'
