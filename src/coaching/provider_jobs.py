@@ -12,6 +12,7 @@ from .coros_connection import CorosConnectionError, invoke_coros_operation
 from .coros_fit import fetch_selected_fit
 from .downloads import DownloadError
 from .fit import FitImportError
+from .live_fit import verified_completion
 from .oauth import TokenStore
 from .strava import StravaClient
 from .strava_commands import sync_strava
@@ -32,16 +33,13 @@ def acquire_coros_fits(commands, activities, *, now):
         }
     )
     for label_id, sport in pairs:
-        key = f"coros:fit:{label_id}:{sport}"
-        state = commands.store.get_state(key) or {}
+        if verified_completion(commands, {"labelId": label_id, "sportType": sport}):
+            counts["skipped"] += 1
+            continue
         retry_key = f"coros:scheduled_fit:{label_id}:{sport}"
         retry = commands.store.get_state(retry_key) or {}
         attempts = retry.get("attempts", 0)
-        if (
-            state.get("status") == "downloaded"
-            or attempts >= 5
-            or retry.get("retry_after", 0) > now
-        ):
+        if attempts >= 5 or retry.get("retry_after", 0) > now:
             counts["skipped"] += 1
             continue
         if counts["attempted"] >= 2:

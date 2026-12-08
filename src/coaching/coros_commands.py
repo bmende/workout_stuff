@@ -15,11 +15,13 @@ import secrets
 import threading
 import time
 from collections.abc import Callable
+from contextlib import ExitStack
 from datetime import date
 from pathlib import Path
 from typing import Any
 
 from .coros_connection import APPROVED_OPERATION_TOOLS, McpOperation
+from .legacy_fit import _DIR_FLAGS, _open_data_directory, _private_directory, _Unresolved
 from .locks import exclusive_lock
 from .storage import Store
 
@@ -136,35 +138,51 @@ def _activity_pair(label_id: str, sport_type: int) -> dict[str, Any]:
 
 
 def _private_response(
-    data_dir: Path, tool: str, schema: dict[str, Any], response: Any
+    data_dir: Path, tool: str, schema: dict[str, Any], arguments: dict[str, Any], response: Any
 ) -> dict[str, Any]:
-    raw_dir = data_dir / "raw" / "coros-mcp"
-    raw_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    raw_dir.chmod(0o700)
     payload = {
         "tool": tool,
         "schema": schema,
+        "arguments": arguments,
         "acquired_at": int(time.time()),
         "response": response,
     }
+    # Preserve normal UTF-8 and escape lone surrogates in provider JSON strings.
     encoded = json.dumps(
         payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
-    ).encode()
+    ).encode("utf-8", errors="backslashreplace")
     digest = hashlib.sha256(encoded).hexdigest()
     filename = f"{int(time.time())}-{tool}-{digest[:16]}.json"
-    destination = raw_dir / filename
-    temporary = raw_dir / f".{filename}.{secrets.token_hex(12)}.tmp"
-    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    temporary = f".{filename}.{secrets.token_hex(12)}.tmp"
     try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(encoded)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, destination)
-        destination.chmod(0o600)
-    finally:
-        temporary.unlink(missing_ok=True)
-    return {"sha256": digest, "path": str(destination.relative_to(data_dir))}
+        with ExitStack() as stack:
+            directory = _open_data_directory(data_dir, stack)
+            for component in ("raw", "coros-mcp"):
+                try:
+                    os.mkdir(component, mode=0o700, dir_fd=directory)
+                except FileExistsError:
+                    pass
+                directory = os.open(component, _DIR_FLAGS, dir_fd=directory)
+                stack.callback(os.close, directory)
+                _private_directory(directory)
+            fd = os.open(
+                temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory,
+            )
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(encoded)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(temporary, filename, src_dir_fd=directory, dst_dir_fd=directory)
+                os.fsync(directory)
+            finally:
+                try:
+                    os.unlink(temporary, dir_fd=directory)
+                except FileNotFoundError:
+                    pass
+    except (OSError, _Unresolved):
+        raise CorosCommandError("private COROS response storage is unavailable or unsafe") from None
+    return {"sha256": digest, "path": f"raw/coros-mcp/{filename}"}
 
 
 def _extract_response(value: Any) -> Any:
@@ -257,7 +275,14 @@ class CorosCommands:
             raise CorosCommandError("approved COROS tool is absent from saved schemas")
         _validate_arguments(schema, arguments)
         response = self.invoke(McpOperation(tool, arguments))
-        provenance = _private_response(self.data_dir, tool, schema, response)
+        provenance = _private_response(self.data_dir, tool, schema, arguments, response)
+        if tool in _FIT_TOOLS:
+            if isinstance(response, dict) and response.get("isError"):
+                raise CorosCommandError(
+                    "COROS tool returned an error; private response review required"
+                )
+            # FIT acquisition validates the saved envelope without decoding opaque text blocks.
+            return None, schema, provenance
         return _extract_response(response), schema, provenance
 
     def history(
@@ -318,9 +343,10 @@ class CorosCommands:
             raise CorosCommandError("FIT operation is not approved")
         with _LOCK, self._writer_lock():
             pair = self._selected()
-            status_key = f"coros:fit:{pair['labelId']}:{pair['sportType']}"
-            previous = self.store.get_state(status_key)
-            if isinstance(previous, dict) and previous.get("status") == "downloaded":
+            status_key = f"coros:fit_request:{pair['labelId']}:{pair['sportType']}"
+            from .live_fit import verified_completion
+
+            if verified_completion(self, pair):
                 return {"source": pair, "status": "already_downloaded"}
             quota = self.store.get_state("coros:fit_quota") or {
                 "started_at": int(time.time()),
@@ -352,11 +378,3 @@ class CorosCommands:
             provenance = raw_provenance
             self.store.set_state(status_key, {"status": "available", "provenance": provenance})
             return {"source": pair, "status": "available", "provenance": provenance}
-
-    def mark_fit_downloaded(self) -> None:
-        """Called only by the download owner after private bytes were safely stored."""
-        with _LOCK, self._writer_lock():
-            pair = self._selected()
-            self.store.set_state(
-                f"coros:fit:{pair['labelId']}:{pair['sportType']}", {"status": "downloaded"}
-            )

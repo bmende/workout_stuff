@@ -68,6 +68,7 @@ def test_v1_to_v3_migration_is_db_only(tmp_path, monkeypatch):
         return real_open(path, flags, *args, **kwargs)
 
     with monkeypatch.context() as guard:
+        guard.setattr(storage, "SCHEMA_VERSION", 3)
         guard.setattr(os, "open", guarded_open)
         guard.setattr(
             legacy_fit, "_verify_file", lambda *args: pytest.fail("attempted verification"),
@@ -79,6 +80,26 @@ def test_v1_to_v3_migration_is_db_only(tmp_path, monkeypatch):
     assert [r[0] for r in migrated[0]] == [1, 2, 3]
     assert _snapshot(store, *tables) == before
     assert _snapshot(store, "fit_acquisitions", "source_file_relations") == [[], []]
+    assert file.read_bytes() == _BYTES
+
+
+def test_v3_to_v4_preserves_verified_legacy_evidence(tmp_path, monkeypatch):
+    store, file = _seed_v1(tmp_path, monkeypatch)
+    with monkeypatch.context() as legacy:
+        legacy.setattr(storage, "SCHEMA_VERSION", 3)
+        store.migrate()
+    assert verify(store).outcomes[0].status == "verified"
+    legacy_tables = (
+        "source_records", "component_acquisitions", "original_files", "state",
+        "fit_acquisitions", "source_file_relations", "source_links",
+    )
+    before = _snapshot(store, *legacy_tables)
+    assert [row[0] for row in _snapshot(store, "schema_migrations")[0]] == [1, 2, 3]
+    store.migrate()
+    assert [row[0] for row in _snapshot(store, "schema_migrations")[0]] == [1, 2, 3, 4]
+    assert _snapshot(store, *legacy_tables) == before
+    assert _snapshot(store, "live_fit_acquisitions", "live_fit_source_file_relations") == [[], []]
+    assert verify(store).outcomes[0].status == "already_verified"
     assert file.read_bytes() == _BYTES
 
 

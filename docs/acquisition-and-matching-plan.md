@@ -79,9 +79,38 @@ namespace stable and parent directories trusted during verification. The owner-o
 storage and cooperative lock do not protect against an actor who can swap and restore
 paths between checks, or against same-user or privileged changes after verification.
 
-This API is not connected to the manual FIT command or scheduler. Those paths
-still use legacy markers. Recovery of orphan promoted bytes and shared verified
-completion for manual and queued retrieval are still pending under L2.
+### Schema 4: verified live COROS FIT completion
+
+Manual and scheduled retrieval use the same live writer and the existing writer
+lock. `live_fit_acquisitions` records the stable source row and label/sport pair,
+FIT hash, verification time, parser version, tool, delivery mode, and the hash and
+private path of the saved response envelope (which includes the request arguments).
+`live_fit_source_file_relations` uses a composite foreign key to bind the exact
+source and digest to that acquisition. Both are immutable. Separate sources can
+share an original without sharing acquisition provenance. No canonical activity
+or link is created. Schema 4 does not modify existing rows or access originals.
+
+Live retrieval checks explicit `labelId` and `sportType` claims in the response
+and selected delivery item against the saved request before retrieving the payload.
+Malformed or conflicting claims block completion; a supported opaque delivery need
+not include identity claims, and FIT bytes are not used to infer COROS identity.
+Live retrieval fully parses the bounded payload and verifies the owner-only
+content-addressed file against those exact bytes. It never overwrites an existing
+file at the digest path. Original metadata, acquisition and relation commit
+atomically after verification. A repeat can skip a provider request only when a
+live relation, current source identity, and current file size and digest verify.
+Legacy markers and legacy-only verification are historical evidence, not live
+completion; raw FIT queries still retain a private response and return its reference
+without creating a relation. Retained conflicting source evidence blocks live
+completion. The local FIT file and database checks assume trusted parent directories
+and cooperative writers, not protection against a privileged or same-user actor.
+
+Explicit bounded crash recovery is still pending under L2. A failure after file
+promotion can leave unassociated bytes; this writer does not infer an association
+from them or from a retained response alone. Retrying with a freshly verified
+provider payload can reuse identical secure bytes. A recovery path would require
+an immutable intent committed before promotion, with exact source, response and
+payload proof; unknown bytes are inventory-only.
 
 ## 2. One durable acquisition service
 

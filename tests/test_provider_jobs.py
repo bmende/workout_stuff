@@ -1,10 +1,14 @@
 """Controlled-clock FIT queue tests; no live providers or credentials."""
 
+import json
 from types import SimpleNamespace
 
 import pytest
+from test_coros_commands import TOOLS
+from test_coros_fit_delivery import embedded_fit
+from test_storage_safety import minimal_fit
 
-from coaching.coros_commands import CorosCommandError
+from coaching.coros_commands import CorosCommandError, CorosCommands
 from coaching.provider_jobs import acquire_coros_fits, provider_jobs
 from coaching.storage import Store
 from coaching.sync import Scheduler
@@ -14,20 +18,20 @@ def setup(tmp_path, monkeypatch, failures=()):
     store = Store(tmp_path / "coaching.sqlite3")
     store.migrate()
     calls = []
-    commands = SimpleNamespace(store=store, writer_locked=True)
-    commands.select = lambda label, sport: setattr(commands, "pair", (label, sport))
+    (tmp_path / "raw").mkdir(mode=0o700)
+    (tmp_path / "raw/coros-mcp-tools.json").write_text(json.dumps({"tools": TOOLS}))
+    for pair in pairs("a", "b", "c"):
+        store.upsert_source("coros", pair["labelId"], pair, sport="100")
 
-    def fetch(service, *, direct):
-        assert service.writer_locked and direct
-        label, sport = service.pair
+    def invoke(operation):
+        assert operation.tool_name == "downloadActivityFitFiles"
+        label = operation.arguments["labelId"]
         calls.append(label)
         if label in failures:
             raise CorosCommandError("unavailable")
-        store.set_state(f"coros:fit:{label}:{sport}", {"status": "downloaded"})
-        return {"status": "downloaded"}
+        return embedded_fit(minimal_fit())
 
-    monkeypatch.setattr("coaching.provider_jobs.fetch_selected_fit", fetch)
-    return commands, calls
+    return CorosCommands(tmp_path, store, invoke, writer_locked=True), calls
 
 
 def pairs(*labels):
@@ -52,6 +56,64 @@ def test_queue_bound_restart_and_independent_retry(tmp_path, monkeypatch):
     assert commands.store.get_state("coros:scheduled_fit:a:100")["status"] == "exhausted"
 
 
+def test_malformed_delivery_does_not_abort_later_scheduled_item(tmp_path, monkeypatch):
+    commands, calls = setup(tmp_path, monkeypatch)
+    invoke = commands.invoke
+
+    def malformed_first(operation):
+        response = invoke(operation)
+        if operation.arguments["labelId"] == "a":
+            response["content"][0]["resource"]["mimeType"] = {"invalid": True}
+        return response
+
+    from coaching.locks import exclusive_lock
+
+    commands.invoke = malformed_first
+    with exclusive_lock(tmp_path / ".writer.lock"):
+        outcome = acquire_coros_fits(commands, pairs("a", "b"), now=1000)
+    assert calls == ["a", "b"]
+    assert outcome["attempted"] == 2 and outcome["failed"] == outcome["downloaded"] == 1
+    assert commands.store.get_state("coros:scheduled_fit:a:100")["status"] == "retry"
+    with commands.store.connection() as db:
+        assert [row[0] for row in db.execute("SELECT label_id FROM live_fit_acquisitions")] == ["b"]
+        assert db.execute("SELECT count(*) FROM live_fit_source_file_relations").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("opaque_text", ["9" * 5000, "\ud800"], ids=["long-number", "surrogate"])
+def test_sdk_opaque_fit_text_does_not_abort_queue(tmp_path, monkeypatch, capsys, opaque_text):
+    from mcp.types import CallToolResult
+
+    from coaching.locks import exclusive_lock
+
+    commands, calls = setup(tmp_path, monkeypatch)
+    invoke = commands.invoke
+
+    def sdk_response(operation):
+        response = invoke(operation)
+        if operation.arguments["labelId"] == "a":
+            response["content"].append({"type": "text", "text": opaque_text})
+        response["content"][0]["resource"]["uri"] = "https://files.example.test/synthetic.fit"
+        return CallToolResult.model_validate(response).model_dump(by_alias=True, mode="json")
+
+    commands.invoke = sdk_response
+    with exclusive_lock(tmp_path / ".writer.lock"):
+        outcome = acquire_coros_fits(commands, pairs("a", "b"), now=1000)
+    assert calls == ["a", "b"]
+    assert outcome == dict(attempted=2, downloaded=2, failed=0, skipped=0, quota_blocked=False)
+    with commands.store.connection() as db:
+        rows = db.execute(
+            """SELECT a.label_id, a.response_path FROM live_fit_acquisitions a
+               JOIN live_fit_source_file_relations r ON r.acquisition_id=a.id ORDER BY a.label_id"""
+        ).fetchall()
+    assert [row[0] for row in rows] == ["a", "b"]
+    path = tmp_path / rows[0][1]
+    assert path.stat().st_mode & 0o077 == 0
+    envelope = json.loads(path.read_bytes())
+    assert envelope["response"]["content"][1]["text"] == opaque_text
+    captured = capsys.readouterr()
+    assert captured.out == captured.err == ""
+
+
 def test_quota_deferred_without_consuming_item_attempt(tmp_path, monkeypatch):
     import json
     from datetime import date
@@ -61,7 +123,7 @@ def test_quota_deferred_without_consuming_item_attempt(tmp_path, monkeypatch):
     from coaching.coros_commands import CorosCommands
     from coaching.locks import exclusive_lock
 
-    (tmp_path / "raw").mkdir()
+    (tmp_path / "raw").mkdir(mode=0o700)
     (tmp_path / "raw/coros-mcp-tools.json").write_text(json.dumps({"tools": TOOLS}))
     store = Store(tmp_path / "coaching.sqlite3")
     store.migrate()

@@ -131,6 +131,24 @@ def test_raw_provenance_is_private_and_response_resource_is_not_fetched_or_retur
     assert saved["schema"] == TOOLS[-1]["inputSchema"]
 
 
+def test_private_response_preserves_existing_json_encoding_policy(commands, tmp_path):
+    import math
+
+    service, _, store = commands
+    pair = {"labelId": "known", "sportType": 0}
+    store.upsert_source("coros", "known", pair, sport="0")
+    service.select("known", 0)
+    service.invoke = lambda _: {"structuredContent": {
+        "title": "caf\u00e9", "values": [float("nan"), float("inf"), -float("inf")],
+    }}
+    result = service.detail()
+    encoded = (tmp_path / result["provenance"]["path"]).read_bytes()
+    assert "caf\u00e9".encode("utf-8") in encoded
+    assert b"[NaN,Infinity,-Infinity]" in encoded
+    values = json.loads(encoded)["response"]["structuredContent"]["values"]
+    assert math.isnan(values[0]) and values[1:] == [float("inf"), -float("inf")]
+
+
 def test_fit_uses_discovered_arguments_and_retains_raw_response(commands, tmp_path):
     service, invoker, store = commands
     service.history(date(2025, 1, 1), date(2025, 1, 2))
@@ -156,20 +174,18 @@ def test_fit_uses_discovered_arguments_and_retains_raw_response(commands, tmp_pa
     assert invoker.calls[-1].arguments == {"labelId": "known", "sportType": 0}
     saved = json.loads((tmp_path / result["provenance"]["path"]).read_text())
     assert saved["response"] == {"json": {"ok": True}}
-    assert store.get_state("coros:fit:known:0")["status"] == "available"
+    assert store.get_state("coros:fit_request:known:0")["status"] == "available"
 
 
-def test_fit_quota_is_durable_and_repeated_download_status_skips_call(commands):
+def test_fit_quota_is_durable_and_legacy_download_marker_does_not_skip_call(commands):
     service, invoker, store = commands
     service.history(date(2025, 1, 1), date(2025, 1, 2))
     service.select("known", 0)
-    service.mark_fit_downloaded()
-    assert service.fit() == {
-        "source": {"labelId": "known", "sportType": 0},
-        "status": "already_downloaded",
-    }
-    assert len(invoker.calls) == 1
-    store.set_state("coros:fit:known:0", {"status": "failed"})
+    marker = {"status": "downloaded"}
+    store.set_state("coros:fit:known:0", marker)
+    assert service.fit()["status"] == "available"
+    assert len(invoker.calls) == 2
+    assert store.get_state("coros:fit:known:0") == marker
     store.set_state("coros:fit_quota", {"started_at": 9_999_999_999, "attempts": 50})
     with pytest.raises(CorosCommandError, match="quota"):
         service.fit()
