@@ -6,7 +6,10 @@ _MAX_ROWID = (1 << 63) - 1
 
 
 def next_positive_rowid_sql(
-    table: Literal["source_records", "original_files", "component_acquisitions"],
+    table: Literal[
+        "source_records", "original_files", "component_acquisitions",
+        "strava_fetches", "strava_coherent_snapshots",
+    ],
 ) -> str:
     """Return an expression for use inside INSERT, with a fixed schema table name."""
     # A legacy negative high-water mark can make SQLite implicitly assign -1.

@@ -16,6 +16,7 @@ import unicodedata
 import webbrowser
 from datetime import UTC, datetime
 from pathlib import Path
+from sqlite3 import Error as SQLiteError
 from zoneinfo import ZoneInfo
 
 from .authorization import AuthorizationError, authorize_strava
@@ -95,8 +96,8 @@ def parser() -> argparse.ArgumentParser:
         action="store_true",
         help="review and optionally replace Strava application credentials before authorization",
     )
-    for name in ("strava-activities", "strava-sync"):
-        is_sync = name == "strava-sync"
+    for name in ("strava-activities", "strava-sync", "strava-reconcile"):
+        is_sync = name != "strava-activities"
         command = sub.add_parser(
             name,
             help="acquire Strava activity components" if is_sync else "query Strava summaries",
@@ -115,6 +116,17 @@ def parser() -> argparse.ArgumentParser:
             command.add_argument("--max-requests", type=int, default=60)
     drain = sub.add_parser("strava-drain", help="acquire due Strava components without discovery")
     drain.add_argument("--max-requests", type=int, default=60)
+    for action, help_text in (
+        ("refresh", "refetch selected completed Strava components"),
+        ("reset", "locally requeue selected terminal Strava component failures"),
+    ):
+        maintenance = sub.add_parser(f"strava-{action}", help=help_text)
+        maintenance.add_argument("--source-id", type=int, action="append", required=True,
+                                 help="local source ID from sources list; repeat up to 20 times")
+        maintenance.add_argument("--component", choices=("detail", "streams"), action="append",
+                                 required=True, help="repeat to select both components")
+        if action == "refresh":
+            maintenance.add_argument("--max-requests", type=int, default=60)
     detail = sub.add_parser("strava-activity", help="query one Strava activity")
     detail.add_argument("activity_id")
     streams = sub.add_parser("strava-streams", help="query selected Strava activity streams")
@@ -155,7 +167,8 @@ def parser() -> argparse.ArgumentParser:
     # Share argument definitions and handlers with the compatibility spellings.
     legacy = dict(sub.choices)
     for provider, actions in {
-        "strava": ("authorize", "activities", "activity", "streams", "sync", "drain"),
+        "strava": ("authorize", "activities", "activity", "streams", "sync", "drain",
+                  "refresh", "reset", "reconcile"),
         "coros": ("authorize", "activities", "activity", "laps", "fetch-fit", "tools", "sync"),
     }.items():
         group = sub.add_parser(
@@ -463,18 +476,29 @@ def main(argv: list[str] | None = None) -> int:
         return check_private_artifacts()
     if args.command == "review-fit":
         return _review_fit_command(args)
-    settings = Settings.from_environment()
-    if args.data_dir:
-        settings = type(settings)(
-            args.data_dir.expanduser(),
-            settings.timezone,
-            settings.strava_client_id,
-            settings.strava_client_secret,
-            settings.coros_allowed_hosts,
+    maintenance = args.command in {"strava-reset", "strava-refresh", "strava-reconcile"}
+    try:
+        settings = (
+            Settings.from_environment(load_provider_credentials=False)
+            if args.command == "strava-reset" else Settings.from_environment()
         )
-    settings.initialize()
-    store = Store(settings.database_path)
-    store.migrate()
+        if args.data_dir:
+            settings = type(settings)(
+                args.data_dir.expanduser(),
+                settings.timezone,
+                settings.strava_client_id,
+                settings.strava_client_secret,
+                settings.coros_allowed_hosts,
+            )
+        settings.initialize()
+        store = Store(settings.database_path)
+        store.migrate()
+    except (SQLiteError, OSError, ValueError, TypeError, AttributeError, RuntimeError):
+        if not maintenance:
+            raise
+        print("Strava maintenance failed: local configuration or storage unavailable",
+              file=sys.stderr)
+        return 1
     if args.command in _INVENTORIES:
         _print_inventory(args, store, settings.timezone)
         return 0
@@ -547,6 +571,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command in {
         "strava-activities", "strava-activity", "strava-streams", "strava-sync", "strava-drain",
+        "strava-refresh", "strava-reset", "strava-reconcile",
     }:
         from contextlib import nullcontext
         from datetime import UTC, datetime, timedelta
@@ -557,9 +582,26 @@ def main(argv: list[str] | None = None) -> int:
             get_strava_activity,
             get_strava_streams,
             list_strava_activities,
+            refresh_strava_components,
+            reset_strava_components,
             sync_strava,
         )
 
+        if args.command == "strava-reset":
+            try:
+                output = reset_strava_components(
+                    store, source_ids=args.source_id, components=args.component,
+                    lock=lambda: exclusive_lock(settings.data_dir / ".writer.lock"),
+                )
+            except StravaCommandError as exc:
+                print(f"Strava reset failed: {exc}", file=sys.stderr)
+                return 1
+            except (SQLiteError, OSError, ProcessLocked):
+                print("Strava reset failed: local storage or writer lock unavailable",
+                      file=sys.stderr)
+                return 1
+            print(json.dumps(output, sort_keys=True))
+            return 0
         if not settings.strava_client_id or not settings.strava_client_secret:
             print("Strava credentials missing; run strava-authorize --configure", file=sys.stderr)
             return 2
@@ -570,8 +612,9 @@ def main(argv: list[str] | None = None) -> int:
                 TokenStore(settings.token_path),
             )
             managed = (
-                nullcontext() if args.command in {"strava-sync", "strava-drain"}
-                else client.managed(store, RequestBudget())
+                nullcontext() if args.command in {
+                    "strava-sync", "strava-drain", "strava-refresh", "strava-reconcile",
+                } else client.managed(store, RequestBudget())
             )
             with exclusive_lock(settings.data_dir / ".writer.lock"), managed:
                 if args.command == "strava-drain":
@@ -579,7 +622,12 @@ def main(argv: list[str] | None = None) -> int:
                         client, store, lock=nullcontext, drain_only=True,
                         max_requests=args.max_requests,
                     )
-                elif args.command in {"strava-activities", "strava-sync"}:
+                elif args.command == "strava-refresh":
+                    output = refresh_strava_components(
+                        client, store, source_ids=args.source_id, components=args.component,
+                        lock=nullcontext, max_requests=args.max_requests,
+                    )
+                elif args.command in {"strava-activities", "strava-sync", "strava-reconcile"}:
                     start = (
                         datetime.strptime(args.start, "%Y-%m-%d").replace(tzinfo=UTC)
                         if args.start is not None
@@ -594,10 +642,10 @@ def main(argv: list[str] | None = None) -> int:
                     kwargs = dict(
                         after=start, before=end, per_page=args.limit, max_pages=args.pages
                     )
-                    if args.command == "strava-sync":
+                    if args.command != "strava-activities":
                         output = sync_strava(
                             client, store, lock=nullcontext, max_requests=args.max_requests,
-                            **kwargs,
+                            reconcile=args.command == "strava-reconcile", **kwargs,
                         )
                     else:
                         output = list_strava_activities(
@@ -609,8 +657,16 @@ def main(argv: list[str] | None = None) -> int:
                     output = get_strava_streams(
                         client, args.activity_id, tuple(args.keys.split(",")), lock=nullcontext
                     )
-        except (StravaCommandError, StravaError, ProcessLocked, ValueError, OverflowError) as exc:
-            print(f"Strava query failed: {exc}", file=sys.stderr)
+        except (SQLiteError, OSError, ProcessLocked):
+            print("Strava query failed: local storage or writer lock unavailable", file=sys.stderr)
+            return 1
+        except (StravaCommandError, StravaError, ValueError, OverflowError) as exc:
+            private_command = args.command in {"strava-refresh", "strava-reconcile"}
+            message = (
+                "invalid request or response"
+                if private_command and not isinstance(exc, StravaCommandError) else str(exc)
+            )
+            print(f"Strava query failed: {message}", file=sys.stderr)
             return 1
         print(json.dumps(output, sort_keys=True))
         return 0

@@ -1,11 +1,13 @@
 """Durable, observational fixed-window discovery and independent Strava acquisitions."""
 
 import math
+import re
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from .strava import DEFAULT_ATTEMPTS, RequestBudget, StravaError
+from .strava_snapshots import append_fetch, fetch_time, metadata_bindings
 
 STREAM_KEYS = (
     "time", "distance", "latlng", "altitude", "heartrate", "velocity_smooth", "cadence",
@@ -13,6 +15,11 @@ STREAM_KEYS = (
 )
 MAX_JOB_ATTEMPTS = 5
 MAX_WINDOW_PAGES = 100
+# fromisoformat silently truncates excess fraction digits. Admit only exact UTC inputs.
+_START_DATE = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+    r"(?:\.[0-9]{1,6})?(?:Z|[+-](?:[01][0-9]|2[0-3]):?[0-5][0-9])"
+)
 PROVIDER_STOPS = {"authentication", "provider_cooldown"}
 GLOBAL_STOPS = PROVIDER_STOPS | {
     "elapsed_budget", "byte_budget", "request_budget", "request_reserve",
@@ -47,7 +54,7 @@ def _fields(payload):
         raise _invalid()
     if start is not None:
         try:
-            if not isinstance(start, str) or len(start) > 40:
+            if not isinstance(start, str) or not _START_DATE.fullmatch(start):
                 raise ValueError
             parsed = datetime.fromisoformat(start)
             if parsed.utcoffset() is None:
@@ -63,7 +70,7 @@ def _fields(payload):
     return sport, start, distance
 
 
-def _window(store, after, before, per_page, lane):
+def _window(store, after, before, per_page, lane, *, reconcile=False):
     with store.connection() as db:
         if lane == "scheduled":
             previous = db.execute(
@@ -73,18 +80,22 @@ def _window(store, after, before, per_page, lane):
                 return previous
         previous = db.execute(
             """SELECT * FROM strava_discovery WHERE lane=? AND after_epoch=? AND before_epoch=?
-                   AND per_page=? ORDER BY id DESC LIMIT 1""",
-            (lane, after, before, per_page),
+                   AND (per_page=? OR ?) ORDER BY id DESC LIMIT 1""",
+            (lane, after, before, per_page, reconcile),
         ).fetchone()
-        if previous and previous["state"] != "ended":
+        if not reconcile and previous and previous["state"] != "ended":
             return previous
         return db.execute(
-            """INSERT INTO strava_discovery(lane, after_epoch, before_epoch, per_page)
-               VALUES (?, ?, ?, ?) RETURNING *""", (lane, after, before, per_page),
+            """INSERT INTO strava_discovery(lane, after_epoch, before_epoch, per_page,
+                                            is_reconciliation, reconciles_window_id)
+               VALUES (?, ?, ?, ?, ?, ?) RETURNING *""",
+            (lane, after, before, per_page, reconcile,
+             previous["id"] if reconcile and previous else None),
         ).fetchone()
 
 
 def _save_page(store, window, payload, now):
+    fetched_at = fetch_time()
     per_page = window["per_page"]
     if not isinstance(payload, list) or len(payload) > per_page:
         raise _invalid()
@@ -110,6 +121,12 @@ def _save_page(store, window, payload, now):
                 "strava", identifier, activity, sport=sport, started_at_utc=start,
                 distance_m=distance, connection=db,
             )
+            acquisition = db.execute(
+                """SELECT acquisition_id FROM current_components
+                   WHERE source_record_id=? AND component='summary'""", (source,),
+            ).fetchone()[0]
+            append_fetch(db, source, "summary", acquisition, identifier, activity, fetched_at,
+                         started_at=start, window=window["id"])
             seen = db.execute(
                 "INSERT OR IGNORE INTO strava_discovery_seen VALUES (?, ?)", (window["id"], source)
             )
@@ -182,14 +199,25 @@ def _stream_provenance(payload, budget):
     }
 
 
-def _due_job(store, now):
+def _due_job(store, now, selection):
+    clause, params = selection_filter(selection)
     with store.connection() as db:
         return db.execute(
-            """SELECT j.*, s.provider, s.external_id FROM strava_component_jobs j
-               JOIN source_records s ON s.id=j.source_id
-               WHERE j.state IN ('pending', 'retry') AND j.due_at<=?
-               ORDER BY j.due_at, j.source_id, j.component LIMIT 1""", (now,),
+            f"""SELECT j.*, s.provider, s.external_id FROM strava_component_jobs j
+                JOIN source_records s ON s.id=j.source_id
+                WHERE j.state IN ('pending', 'retry') AND j.due_at<=? {clause}
+                ORDER BY j.due_at, j.source_id, j.component LIMIT 1""", (now, *params),
         ).fetchone()
+
+
+def selection_filter(selection):
+    if selection is None:
+        return "", ()
+    sources, components = selection
+    return (
+        f"AND j.source_id IN ({','.join('?' for _ in sources)}) "
+        f"AND j.component IN ({','.join('?' for _ in components)})", (*sources, *components),
+    )
 
 
 def _update_job(db, job, state, reason, attempts, due_at, acquisition=None):
@@ -226,14 +254,20 @@ def _acquire(client, store, job):
             or not 1 <= len(identifier) <= 19 or _identity({"id": int(identifier)}) != identifier
         ):
             raise _invalid("invalid_activity_id")
+        start = None
+        bindings = (None, None)
         if component == "detail":
             payload = client.activity(identifier)
+            fetched_at = fetch_time()
             if _identity(payload) != identifier:
                 raise _invalid("detail_identity_mismatch")
-            _fields(payload)
+            _, start, _ = _fields(payload)
             provenance = {}
         else:
+            with store.connection() as db:
+                bindings = metadata_bindings(db, job["source_id"])
             payload = client.streams(identifier, list(STREAM_KEYS))
+            fetched_at = fetch_time()
             provenance = _stream_provenance(payload, client.budget)
         state = "completed"
         reason = None
@@ -248,9 +282,16 @@ def _acquire(client, store, job):
                 job["source_id"], component, payload, matching_inputs={},
                 parser_version="strava-queue-v1", normalizer_version="raw-only-v1",
                 provenance={"origin": "strava_queue", **provenance},
-                promote=False, connection=db,
+                fetched_at=fetched_at, promote=False, connection=db,
             )
-            _update_job(db, job, state, reason, attempts, due, result.acquisition_id)
+            good = state == "completed"
+            append_fetch(
+                db, job["source_id"], component, result.acquisition_id, identifier, payload,
+                fetched_at, started_at=start.isoformat() if start is not None else None,
+                bindings=bindings, good=good, action=job["maintenance_action"],
+            )
+            acquisition = result.acquisition_id if good or job["acquisition_id"] is None else None
+            _update_job(db, job, state, reason, attempts, due, acquisition)
     except StravaError as exc:
         if exc.reason in GLOBAL_STOPS or exc.reason == "sample_budget" or exc.during_token_refresh:
             if reserved:
@@ -282,18 +323,18 @@ def _acquire(client, store, job):
     return None
 
 
-def _drain(client, store, ceiling):
+def _drain(client, store, ceiling, selection=None):
     client.attempt_ceiling = ceiling
     try:
         # Keep local-only transitions bounded even if malformed rows require no HTTP.
         for _ in range(client.budget.limit):
-            job = _due_job(store, time.time())
+            job = _due_job(store, time.time(), selection)
             if job is None:
                 return None
             stop = _acquire(client, store, job)
             if stop:
                 return stop
-        return _DrainStop("local_job_limit") if _due_job(store, time.time()) else None
+        return _DrainStop("local_job_limit") if _due_job(store, time.time(), selection) else None
     finally:
         client.attempt_ceiling = None
 
@@ -301,15 +342,15 @@ def _drain(client, store, ceiling):
 def _queue_status(store):
     with store.connection() as db:
         return [dict(row) for row in db.execute(
-            """SELECT component, state, reason, count(*) AS count,
+            """SELECT component, state, reason, maintenance_action, count(*) AS count,
                       sum(state IN ('pending', 'retry') AND due_at<=?) AS due
-               FROM strava_component_jobs GROUP BY component, state, reason
-               ORDER BY component, state, reason""", (time.time(),),
+               FROM strava_component_jobs GROUP BY component, state, reason, maintenance_action
+               ORDER BY component, state, reason, maintenance_action""", (time.time(),),
         )]
 
 
 def run_queue(client, store, *, window_bounds, per_page, max_pages, scheduled=False,
-              max_requests=DEFAULT_ATTEMPTS):
+              max_requests=DEFAULT_ATTEMPTS, reconcile=False, selection=None):
     """Run under a caller-held writer lock. A missing window means drain only."""
     budget = RequestBudget(max_requests)
     with client.managed(store, budget):
@@ -320,7 +361,7 @@ def run_queue(client, store, *, window_bounds, per_page, max_pages, scheduled=Fa
         persisted = pages = 0
         if window_bounds is not None:
             lane = "scheduled" if scheduled else "manual"
-            window = _window(store, *window_bounds, per_page, lane)
+            window = _window(store, *window_bounds, per_page, lane, reconcile=reconcile)
             if window["state"] == "partial":
                 drained = _drain(client, store, math.ceil(budget.limit / 2))
                 if drained is not None:
@@ -351,7 +392,7 @@ def run_queue(client, store, *, window_bounds, per_page, max_pages, scheduled=Fa
                             (stop or "page_cap", window["id"]),
                         ).fetchone()
         if stop not in GLOBAL_STOPS and not drain_interrupted:
-            drained = _drain(client, store, budget.limit)
+            drained = _drain(client, store, budget.limit, selection)
             if drained is not None:
                 stop = drained.reason
                 provider_failure = drained.provider_failure or provider_failure
@@ -362,6 +403,8 @@ def run_queue(client, store, *, window_bounds, per_page, max_pages, scheduled=Fa
         if window is not None:
             coverage = {
                 "window_id": window["id"],
+                "is_reconciliation": bool(window["is_reconciliation"]),
+                "reconciles_window_id": window["reconciles_window_id"],
                 "requested_bounds": {
                     "after": window["after_epoch"], "before": window["before_epoch"],
                 },

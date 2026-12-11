@@ -145,20 +145,26 @@ class Settings:
     coros_allowed_hosts: tuple[str, ...] = ("mcp.coros.com",)
 
     @classmethod
-    def from_environment(cls) -> Settings:
+    def from_environment(cls, *, load_provider_credentials: bool = True) -> Settings:
         config_dir = default_config_dir()
         config_path = Path(
             os.environ.get("COACHING_CONFIG_PATH", config_dir / "config.toml")
         ).expanduser()
-        secrets_path = Path(
-            os.environ.get("COACHING_SECRETS_PATH", config_dir / "secrets.toml")
-        ).expanduser()
         config = read_toml(config_path, secret=False)
-        secrets = read_toml(secrets_path, secret=True)
         data_config = config.get("data", {})
         display_config = config.get("display", {})
-        strava_config = config.get("strava", {})
-        strava_secrets = secrets.get("strava", {})
+        client_id = client_secret = None
+        if load_provider_credentials:
+            secrets_path = Path(
+                os.environ.get("COACHING_SECRETS_PATH", config_dir / "secrets.toml")
+            ).expanduser()
+            secrets = read_toml(secrets_path, secret=True)
+            client_id = os.environ.get(
+                "STRAVA_CLIENT_ID", config.get("strava", {}).get("client_id"),
+            )
+            client_secret = os.environ.get(
+                "STRAVA_CLIENT_SECRET", secrets.get("strava", {}).get("client_secret")
+            )
         data_dir = Path(
             os.environ.get(
                 "COACHING_DATA_DIR", data_config.get("directory", "~/.local/share/running-coach")
@@ -174,10 +180,8 @@ class Settings:
         return cls(
             data_dir=data_dir.expanduser(),
             timezone=timezone,
-            strava_client_id=os.environ.get("STRAVA_CLIENT_ID", strava_config.get("client_id")),
-            strava_client_secret=os.environ.get(
-                "STRAVA_CLIENT_SECRET", strava_secrets.get("client_secret")
-            ),
+            strava_client_id=client_id,
+            strava_client_secret=client_secret,
         )
 
     def initialize(self) -> Settings:

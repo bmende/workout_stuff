@@ -8,12 +8,16 @@ persists discovery, acquisitions and queue state.
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
 from datetime import UTC, datetime
+from itertools import islice
 from typing import Any
 
 from .strava import DEFAULT_ATTEMPTS, MAX_ATTEMPTS, StravaClient, StravaError
-from .strava_queue import STREAM_KEYS, run_queue
+from .strava_queue import STREAM_KEYS, run_queue, selection_filter
+
+MAX_MAINTENANCE_SOURCES = 20
 
 MAX_DAYS = 31
 MAX_PAGES = 5
@@ -234,8 +238,11 @@ def sync_strava(
     drain_only: bool = False,
     scheduled: bool = False,
     max_requests: int = DEFAULT_ATTEMPTS,
+    reconcile: bool = False,
 ) -> dict[str, Any]:
-    """Discover within fixed bounds and drain independent durable component jobs."""
+    """Discover and drain; explicit reconciliation starts a fresh manual traversal."""
+    if reconcile and (after is None or before is None or scheduled or drain_only):
+        raise StravaCommandError("reconciliation requires an explicit manual date window")
     if type(per_page) is not int or not 1 <= per_page <= MAX_PER_PAGE:
         raise StravaCommandError(f"per_page must be between 1 and {MAX_PER_PAGE}")
     if type(max_pages) is not int or not 1 <= max_pages <= MAX_PAGES:
@@ -248,5 +255,76 @@ def sync_strava(
     with _require_lock(lock)():
         return run_queue(
             client, store, window_bounds=bounds, per_page=per_page, max_pages=max_pages,
-            scheduled=scheduled, max_requests=max_requests,
+            scheduled=scheduled, max_requests=max_requests, reconcile=reconcile,
         )
+
+
+def _selection(source_ids, components):
+    sources = tuple(islice(source_ids, MAX_MAINTENANCE_SOURCES + 1))
+    kinds = tuple(islice(components, 3))
+    if not 1 <= len(sources) <= MAX_MAINTENANCE_SOURCES or any(
+        type(i) is not int or not 0 < i < 2**63 for i in sources
+    ) or len(set(sources)) != len(sources):
+        raise StravaCommandError("select 1–20 distinct positive local source IDs")
+    if not 1 <= len(kinds) <= 2 or any(
+        k not in ("detail", "streams") for k in kinds
+    ) or len(set(kinds)) != len(kinds):
+        raise StravaCommandError("select detail, streams, or both without duplicates")
+    return sources, kinds
+
+
+def _requeue(store, selection, action):
+    clause, params = selection_filter(selection)
+    allowed = {"completed"} if action == "refresh" else {"blocked", "exhausted", "unavailable"}
+    with store.connection() as db:
+        db.execute("BEGIN IMMEDIATE")
+        jobs = db.execute(
+            f"""SELECT j.source_id, j.component, j.state FROM strava_component_jobs j
+                JOIN source_records s ON s.id=j.source_id WHERE s.provider='strava' {clause}""",
+            params,
+        ).fetchall()
+        if len(jobs) != len(selection[0]) * len(selection[1]):
+            raise StravaCommandError("selection includes an unknown or non-queued Strava source")
+        if any(j["state"] not in allowed for j in jobs):
+            raise StravaCommandError(f"selection includes a component not eligible for {action}")
+        db.execute(
+            f"""UPDATE strava_component_jobs AS j SET state='pending', attempts=0, due_at=?,
+                 reason=NULL, maintenance_action=? WHERE 1=1 {clause}""",
+            (time.time(), action, *params),
+        )
+
+
+def _selected_status(store, selection, action):
+    clause, params = selection_filter(selection)
+    with store.connection() as db:
+        jobs = [dict(row) for row in db.execute(
+            f"""SELECT j.source_id, j.component, j.state, j.reason, j.attempts, j.due_at,
+                       j.acquisition_id AS retained_acquisition_id,
+                       g.fetch_id AS last_good_fetch_id, x.id AS coherent_snapshot_id
+                FROM strava_component_jobs j
+                LEFT JOIN strava_last_good_fetches g USING (source_id, component)
+                LEFT JOIN strava_current_coherent_snapshots x USING (source_id)
+                WHERE 1=1 {clause} ORDER BY j.source_id, j.component""", params,
+        )]
+    return {"action": action, "components": jobs}
+
+
+def reset_strava_components(store, *, source_ids, components, lock=None):
+    """Reset selected terminal failures locally, without credentials or provider requests."""
+    selection = _selection(source_ids, components)
+    with _require_lock(lock)():
+        _requeue(store, selection, "reset")
+        return _selected_status(store, selection, "reset")
+
+
+def refresh_strava_components(client, store, *, source_ids, components, lock=None,
+                              max_requests=DEFAULT_ATTEMPTS):
+    """Requeue selected completed jobs and spend this invocation only on those jobs."""
+    selection = _selection(source_ids, components)
+    if type(max_requests) is not int or not 1 <= max_requests <= MAX_ATTEMPTS:
+        raise StravaCommandError(f"max_requests must be between 1 and {MAX_ATTEMPTS}")
+    with _require_lock(lock)():
+        _requeue(store, selection, "refresh")
+        report = run_queue(client, store, window_bounds=None, per_page=1, max_pages=1,
+                           max_requests=max_requests, selection=selection)
+        return {**report, **_selected_status(store, selection, "refresh")}

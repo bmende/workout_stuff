@@ -23,9 +23,9 @@ from .acquisition_storage import (
 from .fit_storage import MIGRATION_3
 from .live_fit_schema import MIGRATION_4, MIGRATION_5
 from .sqlite_ids import next_positive_rowid_sql
-from .strava_queue_schema import MIGRATION_6
+from .strava_queue_schema import MIGRATION_6, MIGRATION_7
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 INVENTORY_DEFAULT_LIMIT = 20
 INVENTORY_MAX_LIMIT = 100
 _MAX_SQLITE_INTEGER = (1 << 63) - 1
@@ -80,7 +80,7 @@ CREATE TABLE IF NOT EXISTS sync_attempts (
 """
 _MIGRATIONS = {
     1: _MIGRATION_1, 2: MIGRATION_2, 3: MIGRATION_3,
-    4: MIGRATION_4, 5: MIGRATION_5, 6: MIGRATION_6,
+    4: MIGRATION_4, 5: MIGRATION_5, 6: MIGRATION_6, 7: MIGRATION_7,
 }
 
 

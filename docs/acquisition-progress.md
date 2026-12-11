@@ -39,8 +39,12 @@ Each committed page stores summaries, both jobs, and continuation together.
 exhaustive. Strava's scope, date boundaries, and offset ordering are not verified
 as a snapshot. New IDs at the same timestamp can advance normally. Repeated IDs,
 a newer start after an older one, or a 100-page window cap block traversal without
-guessing a cursor. Blocked windows
-are retained; a different bounded query is possible, but is not reconciliation.
+guessing a cursor. `strava reconcile` uses the same bounds and caps as `strava sync`,
+but always starts a new manual traversal at page 1 and retains older windows and
+seen IDs. It records the previous manual window for the same bounds, if any.
+Resume a partial reconciliation with `strava sync` on the same bounds and page
+size rather than repeatedly restarting it. Reconciliation is observational and
+never resets per-component attempts just because a source reappears.
 
 `coaching strava drain` skips discovery and processes due jobs. Sync first makes
 at least half its attempt budget available to already-due jobs, in oldest-due
@@ -70,11 +74,30 @@ the acquisition report in `sync run-due` and `sync status`. Provider failures en
 scheduler retry backoff, respecting any longer cooldown; a normal page cap does not
 count as failure.
 
-Detail and stream payloads are retained as immutable JSON evidence, not promoted
-as a coherent matching set. Explicit refresh, blocked-window/job reconciliation,
-and coherence verification are follow-ons. Regular rediscovery does not requeue
-completed or terminal jobs. The earlier `StravaClient.incremental_sync` writer is
-retired; use `sync_strava` with the shared writer lock instead.
+`strava refresh` explicitly requeues completed detail or stream jobs and drains
+only the selection under the shared request/cooldown budget. `strava reset`
+locally requeues blocked, exhausted, or unavailable jobs. Both validate the whole
+selection (up to 20 local source IDs, one or both components) before changing job
+state. Last-good acquisitions survive failed or unavailable refreshes. Job status
+reports the maintenance action separately; use drain to resume outstanding work.
+Regular rediscovery does not requeue completed or terminal jobs. The earlier
+`StravaClient.incremental_sync` writer is retired; use `sync_strava` instead.
+
+Schema 7 records immutable fetch observations separately from deduplicated raw
+JSON acquisitions, including the requested provider identity and actual observation
+time. It does not infer bindings for schema 6 acquisitions. Obtain new summary,
+detail and stream observations to build a snapshot for those sources. The internal
+`current_strava_snapshot(store, source_id)` returns local fetch references and an
+acquisition-input fingerprint when the current summary and detail agree on identity,
+UTC start and elapsed duration, and the stream fetch was bound to those anchor
+generations. Timestamps with more than six fractional second digits are rejected
+rather than rounded or truncated. Changing either anchor invalidates the old binding, even if the
+metadata later reverts. A bounded, strictly increasing non-negative integer time
+axis must be present; nonzero offsets are preserved. Identical refetches and title
+edits do not change the input fingerprint. This is neither a normalized matching
+fingerprint nor proof that auxiliary series align: normalization, alignment,
+matching rules and link decisions remain deferred. Detail and streams are not
+promoted into `current_components`.
 
 COROS history preserves raw responses privately and upserts source records without
 automatic cross-provider linking. Detail and laps require an exact previously

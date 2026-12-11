@@ -224,6 +224,25 @@ allows at most 31 days, and defaults to 20 activities per page and one page.
 Repeat the same bounds and page size to resume partial discovery; `strava drain`
 processes due detail and stream jobs without discovery. Sync reports observed
 coverage and outstanding jobs separately, not exhaustive history.
+
+Use local IDs from `coaching sources list` for component maintenance:
+
+```bash
+coaching strava refresh --source-id 1 --component detail --max-requests 4
+coaching strava reset --source-id 1 --component streams
+coaching strava reconcile --start 2025-01-01 --end 2025-01-07 --pages 2
+```
+
+Refresh selects completed jobs only and retains the last good response on failure.
+Reset requeues blocked, exhausted, or unavailable jobs locally without contacting
+Strava. Both commands accept up to 20 distinct local IDs and one or both components;
+every selected source/component pair must be eligible. Use `strava drain` to
+process requeued or budget-deferred jobs. Reconciliation deliberately starts a new
+traversal at page 1; use `strava sync` with the same bounds and page size to resume
+it. Reconciliation preserves prior observations and does not reset component
+attempts; use explicit reset for that. Maintenance reports omit provider IDs and
+payloads. A successful invocation does not imply all selected work completed.
+
 Strava query output may contain private health/location data; do not share it
 publicly. See [acquisition progress](docs/acquisition-progress.md) for bounds and
 remaining limitations. After an interrupted COROS FIT import, an operator can call
