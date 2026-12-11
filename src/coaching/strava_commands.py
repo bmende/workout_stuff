@@ -2,8 +2,8 @@
 
 Every provider call can refresh and rotate the local token. Therefore every
 public function requires a caller-supplied shared writer-lock context-manager
-factory. Read functions do not retain provider payloads; only ``sync_strava``
-persists summaries and sync state.
+factory. Raw query functions do not retain provider payloads; ``sync_strava``
+persists discovery, acquisitions and queue state.
 """
 
 from __future__ import annotations
@@ -12,12 +12,13 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
-from .strava import StravaClient, StravaError
+from .strava import DEFAULT_ATTEMPTS, MAX_ATTEMPTS, StravaClient, StravaError
+from .strava_queue import STREAM_KEYS, run_queue
 
 MAX_DAYS = 31
 MAX_PAGES = 5
 MAX_PER_PAGE = 50
-MAX_STREAM_KEYS = 8
+MAX_STREAM_KEYS = len(STREAM_KEYS)
 DEFAULT_STREAM_KEYS = ("time", "latlng", "distance", "altitude", "heartrate", "watts")
 
 
@@ -230,47 +231,22 @@ def sync_strava(
     per_page: int = 20,
     max_pages: int = 1,
     lock: Callable[[], Any] | None = None,
+    drain_only: bool = False,
+    scheduled: bool = False,
+    max_requests: int = DEFAULT_ATTEMPTS,
 ) -> dict[str, Any]:
-    """Explicitly persist a finite list under the caller's shared writer lock.
-
-    If the page cap may have cut off older activities, summaries are still
-    idempotently saved but the incremental checkpoint is deliberately unchanged.
-    The next explicit sync repeats the overlap rather than skipping unseen data.
-    """
-    persisted = 0
+    """Discover within fixed bounds and drain independent durable component jobs."""
+    if type(per_page) is not int or not 1 <= per_page <= MAX_PER_PAGE:
+        raise StravaCommandError(f"per_page must be between 1 and {MAX_PER_PAGE}")
+    if type(max_pages) is not int or not 1 <= max_pages <= MAX_PAGES:
+        raise StravaCommandError(f"max_pages must be between 1 and {MAX_PAGES}")
+    if type(max_requests) is not int or not 1 <= max_requests <= MAX_ATTEMPTS:
+        raise StravaCommandError(f"max_requests must be between 1 and {MAX_ATTEMPTS}")
+    if drain_only and (after is not None or before is not None):
+        raise StravaCommandError("drain-only does not accept date bounds")
+    bounds = None if drain_only else _window(after, before)
     with _require_lock(lock)():
-        after_epoch, before_epoch = _window(after, before)
-        listing = _list_unlocked(
-            client, after=after_epoch, before=before_epoch, per_page=per_page, max_pages=max_pages
+        return run_queue(
+            client, store, window_bounds=bounds, per_page=per_page, max_pages=max_pages,
+            scheduled=scheduled, max_requests=max_requests,
         )
-        activities = listing["activities"]
-        latest: int | None = None
-        for activity in activities:
-            identifier = activity.get("id")
-            if identifier is None:
-                raise StravaError("Strava activity has no id")
-            store.upsert_source(
-                "strava",
-                str(identifier),
-                activity,
-                sport=activity.get("sport_type"),
-                started_at_utc=activity.get("start_date"),
-                distance_m=activity.get("distance"),
-            )
-            start = activity.get("start_date")
-            if isinstance(start, str):
-                try:
-                    epoch = int(datetime.fromisoformat(start.replace("Z", "+00:00")).timestamp())
-                except ValueError:
-                    continue
-                latest = epoch if latest is None else max(latest, epoch)
-            persisted += 1
-        truncated = listing["provenance"]["truncated"]
-        if latest is not None and not truncated:
-            store.set_state("strava_sync", {"after": max(0, latest - 300)})
-    return {
-        "provider": "strava",
-        "persisted": persisted,
-        "provenance": {**listing["provenance"], "persisted": True},
-        "checkpoint_advanced": latest is not None and not listing["provenance"]["truncated"],
-    }

@@ -63,6 +63,11 @@ aligned by index only with compatible metadata and exactly equal lengths. Null,
 non-finite, out-of-range, unequal, duplicate, and non-monotonic samples are
 counted and named in limitation codes. No missing samples are inferred.
 
+The durable Strava queue retains detail and keyed stream evidence separately.
+It records missing or empty requested streams and does not promote responses into
+current matching inputs. A completed queue job does not certify time alignment,
+coverage, or coherence with a particular summary or detail version.
+
 Stream-only analysis is explicitly limited analysis, not original-FIT analysis.
 A comparison report accepts only explicit user-confirmed Strava and COROS IDs.
 It records acquisition time, coverage, limitations, and parser provenance while

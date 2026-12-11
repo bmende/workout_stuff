@@ -98,7 +98,8 @@ def parser() -> argparse.ArgumentParser:
     for name in ("strava-activities", "strava-sync"):
         is_sync = name == "strava-sync"
         command = sub.add_parser(
-            name, help="explicitly sync Strava summaries" if is_sync else "query Strava summaries"
+            name,
+            help="acquire Strava activity components" if is_sync else "query Strava summaries",
         )
         command.add_argument("--start", required=is_sync, help="inclusive UTC date YYYY-MM-DD")
         command.add_argument("--end", required=is_sync, help="inclusive UTC date YYYY-MM-DD")
@@ -110,6 +111,10 @@ def parser() -> argparse.ArgumentParser:
             + " (default: %(default)s)",
         )
         command.add_argument("--pages", type=int, default=1, help="page cap (default: %(default)s)")
+        if is_sync:
+            command.add_argument("--max-requests", type=int, default=60)
+    drain = sub.add_parser("strava-drain", help="acquire due Strava components without discovery")
+    drain.add_argument("--max-requests", type=int, default=60)
     detail = sub.add_parser("strava-activity", help="query one Strava activity")
     detail.add_argument("activity_id")
     streams = sub.add_parser("strava-streams", help="query selected Strava activity streams")
@@ -150,7 +155,7 @@ def parser() -> argparse.ArgumentParser:
     # Share argument definitions and handlers with the compatibility spellings.
     legacy = dict(sub.choices)
     for provider, actions in {
-        "strava": ("authorize", "activities", "activity", "streams", "sync"),
+        "strava": ("authorize", "activities", "activity", "streams", "sync", "drain"),
         "coros": ("authorize", "activities", "activity", "laps", "fetch-fit", "tools", "sync"),
     }.items():
         group = sub.add_parser(
@@ -540,11 +545,13 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         print(json.dumps({"provider": result.provider, "granted_scopes": result.granted_scopes}))
         return 0
-    if args.command in {"strava-activities", "strava-activity", "strava-streams", "strava-sync"}:
+    if args.command in {
+        "strava-activities", "strava-activity", "strava-streams", "strava-sync", "strava-drain",
+    }:
         from contextlib import nullcontext
         from datetime import UTC, datetime, timedelta
 
-        from .strava import StravaClient, StravaError
+        from .strava import RequestBudget, StravaClient, StravaError
         from .strava_commands import (
             StravaCommandError,
             get_strava_activity,
@@ -557,13 +564,22 @@ def main(argv: list[str] | None = None) -> int:
             print("Strava credentials missing; run strava-authorize --configure", file=sys.stderr)
             return 2
         try:
-            with exclusive_lock(settings.data_dir / ".writer.lock"):
-                client = StravaClient(
-                    settings.strava_client_id,
-                    settings.strava_client_secret,
-                    TokenStore(settings.token_path),
-                )
-                if args.command in {"strava-activities", "strava-sync"}:
+            client = StravaClient(
+                settings.strava_client_id,
+                settings.strava_client_secret,
+                TokenStore(settings.token_path),
+            )
+            managed = (
+                nullcontext() if args.command in {"strava-sync", "strava-drain"}
+                else client.managed(store, RequestBudget())
+            )
+            with exclusive_lock(settings.data_dir / ".writer.lock"), managed:
+                if args.command == "strava-drain":
+                    output = sync_strava(
+                        client, store, lock=nullcontext, drain_only=True,
+                        max_requests=args.max_requests,
+                    )
+                elif args.command in {"strava-activities", "strava-sync"}:
                     start = (
                         datetime.strptime(args.start, "%Y-%m-%d").replace(tzinfo=UTC)
                         if args.start is not None
@@ -579,7 +595,10 @@ def main(argv: list[str] | None = None) -> int:
                         after=start, before=end, per_page=args.limit, max_pages=args.pages
                     )
                     if args.command == "strava-sync":
-                        output = sync_strava(client, store, lock=nullcontext, **kwargs)
+                        output = sync_strava(
+                            client, store, lock=nullcontext, max_requests=args.max_requests,
+                            **kwargs,
+                        )
                     else:
                         output = list_strava_activities(
                             client, lock=nullcontext, total_limit=args.limit, **kwargs
@@ -714,7 +733,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "sync-run-due":
         from .provider_jobs import provider_jobs
 
-        print(json.dumps(scheduler.run_due(provider_jobs(settings, store)), sort_keys=True))
+        outcome = scheduler.run_due(provider_jobs(settings, store), include_reports=True)
+        print(json.dumps(outcome, sort_keys=True))
         return 0
     return 1
 

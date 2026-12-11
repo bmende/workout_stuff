@@ -230,6 +230,8 @@ def _append(
     normalizer_version: str,
     evidence: dict,
     identity: tuple[str | None, str | None] | None = None,
+    *,
+    promote: bool = True,
 ) -> AcquisitionResult:
     evidence_json = json_text(evidence)
     fingerprint = _sha256(f"matching-evidence-v{EVIDENCE_SCHEMA_VERSION}:{evidence_json}")
@@ -257,7 +259,7 @@ def _append(
                  AND identity_json=?""",
         key,
     ).fetchone()[0]
-    if status != "quarantined":
+    if promote and status != "quarantined":
         db.execute(
             """INSERT INTO current_components (source_record_id, component, acquisition_id)
                VALUES (?, ?, ?)
@@ -319,6 +321,7 @@ def record_component(
     normalizer_version: str,
     provenance: dict | None = None,
     coros_identity: tuple[str, int] | None = None,
+    promote: bool = True,
     _compatibility_summary: bool = False,
     _projected_sport: str | None = None,
 ) -> AcquisitionResult:
@@ -379,6 +382,7 @@ def record_component(
     result = _append(
         db, source_id, component, status, raw_json, provenance_json, fetched_at,
         parser_version, normalizer_version, evidence, pair if provider == "coros" else None,
+        promote=promote,
     )
     if provider == "coros":
         _observe_identity(db, result, pair, outcome)

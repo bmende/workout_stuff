@@ -27,14 +27,54 @@ The same rules apply to the flat `coaching strava-activities` command. Query
 provenance reports unset bounds as `null` and flags results as truncated if the
 cap may have left matches out.
 
-Explicit `strava sync` persists summaries and requires both dates within a
-31-day window. Its `--limit` remains a per-page size (default 20), with one page
-by default. Dates select UTC calendar-day bounds: start is passed at midnight
-and end as the following midnight. Exact start-midnight inclusion depends on the
-provider's `after` semantics and has not been verified. Pagination assumes a short
-provider page is terminal; unusual short nonterminal pages could leave matches
-unreported. Queries can rotate credentials, so they use the same exclusive writer
-lock as sync.
+Explicit `strava sync` persists summaries and queues separate detail and stream
+requests. Both dates are required, at most 31 days apart. Dates send UTC start
+midnight and the midnight following the end date. `--limit` is the page size
+(default 20); `--pages` is the per-invocation page cap (default one). Repeat the
+same dates and page size to resume a partial manual window. The disabled-by-default
+scheduled job resumes its own fixed window before opening another rolling window.
+Each committed page stores summaries, both jobs, and continuation together.
+
+`coverage.state=ended` means a short page was observed, not that discovery is
+exhaustive. Strava's scope, date boundaries, and offset ordering are not verified
+as a snapshot. New IDs at the same timestamp can advance normally. Repeated IDs,
+a newer start after an older one, or a 100-page window cap block traversal without
+guessing a cursor. Blocked windows
+are retained; a different bounded query is possible, but is not reconciliation.
+
+`coaching strava drain` skips discovery and processes due jobs. Sync first makes
+at least half its attempt budget available to already-due jobs, in oldest-due
+order, then discovers and drains with the remaining budget. A small run may spend
+its entire budget on prior work. Discovery errors don't discard jobs. Each job
+can use up to five component tries, persisted with retry backoff even when a request
+cap prevents retrying an observed server failure. Individual HTTP retries count
+separately against the invocation budget. A rejected HTTP
+response is not proof that an activity or stream is unavailable. A valid keyed
+response with no requested samples is recorded as unavailable; missing fields in a
+nonempty response are limitations. All nine supported keys are requested together.
+
+Sync and drain default to 60 actual HTTP attempts (including retry GETs and token
+refresh POSTs); `--max-requests` accepts 1–120. Managed requests use a 120-second
+monotonic admission/stream-check budget, up to 10 seconds per HTTP timeout phase,
+12 MiB per response, 64 MiB per invocation, and a two-million stream sample budget.
+A stream response larger than the full sample budget is blocked; one that only
+exceeds the remaining budget is deferred so smaller due jobs can proceed.
+These are not hard whole-process deadlines or provider daily throttles. Responses
+are read without negotiated compression. CLI raw queries use the same writer lock
+and persisted cooldown (read and overall quotas, Retry-After, and a quarter-hour
+fallback for ambiguous 429s), but do not retain provider payloads. Managed calls
+classify HTTP errors without reading their bodies and do not sleep through cooldown.
+A valid final successful response is committed before any subsequent request can
+proceed; interrupted requests can be replayed. Scheduled Strava results include
+the acquisition report in `sync run-due` and `sync status`. Provider failures enter
+scheduler retry backoff, respecting any longer cooldown; a normal page cap does not
+count as failure.
+
+Detail and stream payloads are retained as immutable JSON evidence, not promoted
+as a coherent matching set. Explicit refresh, blocked-window/job reconciliation,
+and coherence verification are follow-ons. Regular rediscovery does not requeue
+completed or terminal jobs. The earlier `StravaClient.incremental_sync` writer is
+retired; use `sync_strava` with the shared writer lock instead.
 
 COROS history preserves raw responses privately and upserts source records without
 automatic cross-provider linking. Detail and laps require an exact previously
@@ -96,7 +136,7 @@ when scheduler and quota clocks differ. No live scheduler invocation was perform
   response provenance are private. Wahoo origin was subsequently user-confirmed;
   the explicitly confirmed comparison pairs are covered above. No source links
   were created.
-- `sync run-due` now constructs bounded summary jobs for authorized providers.
+- `sync run-due` constructs bounded acquisition jobs for authorized providers.
   It performs no network requests unless the provider is explicitly enabled and due.
   Each job covers at most seven days and 20 summaries; failures are independent.
   COROS also has a direct-delivery FIT queue for known run/cycling types, limited

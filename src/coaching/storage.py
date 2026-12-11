@@ -23,8 +23,9 @@ from .acquisition_storage import (
 from .fit_storage import MIGRATION_3
 from .live_fit_schema import MIGRATION_4, MIGRATION_5
 from .sqlite_ids import next_positive_rowid_sql
+from .strava_queue_schema import MIGRATION_6
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 INVENTORY_DEFAULT_LIMIT = 20
 INVENTORY_MAX_LIMIT = 100
 _MAX_SQLITE_INTEGER = (1 << 63) - 1
@@ -77,7 +78,10 @@ CREATE TABLE IF NOT EXISTS sync_attempts (
     enabled INTEGER NOT NULL DEFAULT 0
 );
 """
-_MIGRATIONS = {1: _MIGRATION_1, 2: MIGRATION_2, 3: MIGRATION_3, 4: MIGRATION_4, 5: MIGRATION_5}
+_MIGRATIONS = {
+    1: _MIGRATION_1, 2: MIGRATION_2, 3: MIGRATION_3,
+    4: MIGRATION_4, 5: MIGRATION_5, 6: MIGRATION_6,
+}
 
 
 def utc_now() -> str:
@@ -247,9 +251,10 @@ class Store:
         provenance: dict | None = None,
         fetched_at: str | None = None,
         coros_identity: tuple[str, int] | None = None,
+        promote: bool = True,
         connection: sqlite3.Connection | None = None,
     ) -> AcquisitionResult:
-        """Record validated JSON evidence and promote it unless identity is quarantined.
+        """Record validated JSON evidence, optionally without current promotion.
 
         This does not update the compatibility projection in ``source_records``.
         Only the first fetch time and provenance are retained for duplicate content.
@@ -261,7 +266,7 @@ class Store:
                     source_record_id, component, raw_payload, matching_inputs=matching_inputs,
                     parser_version=parser_version, normalizer_version=normalizer_version,
                     provenance=provenance, fetched_at=fetched_at, coros_identity=coros_identity,
-                    connection=db,
+                    promote=promote, connection=db,
                 )
         with acquisition_write(connection):
             return record_component(
@@ -269,7 +274,7 @@ class Store:
                 matching_inputs=matching_inputs, parser_version=parser_version,
                 normalizer_version=normalizer_version, provenance=provenance,
                 fetched_at=utc_now() if fetched_at is None else fetched_at,
-                coros_identity=coros_identity,
+                coros_identity=coros_identity, promote=promote,
             )
 
     def store_original_file(

@@ -11,6 +11,19 @@ from .locks import ProcessLocked, exclusive_lock
 from .strava import StravaRateLimitError
 
 
+def _strava_report(provider, checkpoint):
+    if (
+        provider == "strava" and isinstance(checkpoint, dict)
+        and checkpoint.get("provider") == "strava" and {"coverage", "queue"} <= checkpoint.keys()
+    ):
+        return checkpoint
+    return None
+
+
+class _ReportedFailure(RuntimeError):
+    """Route a returned provider failure through the ordinary retry path."""
+
+
 class Scheduler:
     """Serialize provider callbacks without holding a SQLite transaction over I/O."""
 
@@ -48,11 +61,21 @@ class Scheduler:
             self._ensure_state(db)
             rows = db.execute(
                 """SELECT provider,enabled,next_due_at,retry_after_at,retry_count,
-                last_started_at,last_outcome FROM sync_attempts ORDER BY provider"""
+                last_started_at,last_outcome,checkpoint_json FROM sync_attempts ORDER BY provider"""
             ).fetchall()
-        return {row["provider"]: {**dict(row), "enabled": bool(row["enabled"])} for row in rows}
+        status = {}
+        for row in rows:
+            item = dict(row)
+            checkpoint = json.loads(item.pop("checkpoint_json"))
+            report = _strava_report(row["provider"], checkpoint)
+            if report is not None:
+                item["report"] = report
+            status[row["provider"]] = {**item, "enabled": bool(item["enabled"])}
+        return status
 
-    def run_due(self, jobs: dict[str, Callable], interval=timedelta(hours=1)):
+    def run_due(
+        self, jobs: dict[str, Callable], interval=timedelta(hours=1), *, include_reports=False,
+    ):
         if interval <= timedelta(0):
             raise ValueError("sync interval must be positive")
         now = self.clock()
@@ -81,6 +104,7 @@ class Scheduler:
                             "WHERE provider=?",
                             (now.isoformat(), provider),
                         )
+                    encoded = report = None
                     try:
                         checkpoint = jobs[provider]()
                         if checkpoint is not None and not isinstance(checkpoint, dict):
@@ -90,6 +114,9 @@ class Scheduler:
                             if checkpoint is not None
                             else None
                         )
+                        report = _strava_report(provider, checkpoint)
+                        if report is not None and report.get("provider_failure"):
+                            raise _ReportedFailure
                         with self.store.connection() as db:
                             db.execute(
                                 """UPDATE sync_attempts SET next_due_at=?,retry_after_at=NULL,
@@ -120,13 +147,23 @@ class Scheduler:
                                 except OverflowError:
                                     # Never shorten an unrepresentably long cooldown.
                                     retry_at = datetime.max.replace(tzinfo=UTC)
+                        if isinstance(exc, _ReportedFailure):
+                            until = report.get("cooldown_until")
+                            if type(until) in (int, float) and math.isfinite(until):
+                                try:
+                                    retry_at = max(retry_at, datetime.fromtimestamp(until, UTC))
+                                except (OverflowError, OSError, ValueError):
+                                    retry_at = datetime.max.replace(tzinfo=UTC)
                         with self.store.connection() as db:
                             db.execute(
                                 """UPDATE sync_attempts SET retry_after_at=?,retry_count=?,
-                                last_outcome='failed' WHERE provider=?""",
-                                (retry_at.isoformat(), count, provider),
+                                last_outcome='failed',
+                                checkpoint_json=COALESCE(?,checkpoint_json) WHERE provider=?""",
+                                (retry_at.isoformat(), count, encoded, provider),
                             )
                         outcome[provider] = "failed"
+                    if include_reports and report is not None:
+                        outcome[provider] = {"outcome": outcome[provider], "report": report}
         except ProcessLocked:
             return {"sync": "locked"}
         return outcome

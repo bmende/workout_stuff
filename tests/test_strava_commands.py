@@ -4,14 +4,12 @@ import httpx
 import pytest
 
 from coaching.oauth import TokenStore
-from coaching.storage import Store
 from coaching.strava import StravaClient, StravaError, StravaRateLimitError
 from coaching.strava_commands import (
     StravaCommandError,
     get_strava_activity,
     get_strava_streams,
     list_strava_activities,
-    sync_strava,
 )
 
 
@@ -207,48 +205,6 @@ def test_keyed_streams_reject_malformed_metadata(payload):
             ("time",),
             lock=lambda: recording_lock([]),
         )
-
-
-def test_truncated_sync_persists_but_does_not_advance_checkpoint(tmp_path):
-    activities = [
-        {"id": 42, "sport_type": "Run", "start_date": "2025-01-01T10:00:00Z", "distance": 5000.0},
-        {"id": 41, "sport_type": "Run", "start_date": "2024-12-31T10:00:00Z", "distance": 3000.0},
-    ]
-    client, calls = FakeClient(activities), []
-    store = Store(tmp_path / "coaching.sqlite3")
-    store.migrate()
-    store.set_state("strava_sync", {"after": 123})
-    result = sync_strava(
-        client,
-        store,
-        after=1_735_689_600,
-        before=1_735_862_400,
-        per_page=2,
-        max_pages=1,
-        lock=lock_for(calls),
-    )
-    assert calls == ["entered", "exited"]
-    assert result["persisted"] == 2
-    assert result["provenance"]["truncated"] is True
-    assert result["checkpoint_advanced"] is False
-    assert store.get_state("strava_sync") == {"after": 123}
-    with store.connection() as db:
-        assert db.execute("SELECT COUNT(*) FROM source_records").fetchone()[0] == 2
-
-
-def test_complete_sync_advances_checkpoint(tmp_path):
-    client, calls = FakeClient(), []
-    store = Store(tmp_path / "coaching.sqlite3")
-    store.migrate()
-    result = sync_strava(
-        client,
-        store,
-        after=1_735_689_600,
-        before=1_735_862_400,
-        lock=lock_for(calls),
-    )
-    assert result["checkpoint_advanced"] is True
-    assert store.get_state("strava_sync") == {"after": 1_735_725_300}
 
 
 def test_rate_header_exhaustion_stops_bounded_follow_up_requests(tmp_path):

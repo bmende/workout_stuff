@@ -112,4 +112,4 @@ def test_strava_sync_keeps_inclusive_31_day_window(strava_cli, monkeypatch, caps
     assert "date window must not exceed 31 days" in capsys.readouterr().err
     assert main([*command, "2025-01-31"]) == 0
     assert calls == [{"after": 1_735_689_600, "before": 1_738_368_000, "page": 1, "per_page": 20}]
-    assert json.loads(capsys.readouterr().out)["checkpoint_advanced"] is False
+    assert json.loads(capsys.readouterr().out)["coverage"]["state"] == "ended"

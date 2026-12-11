@@ -102,8 +102,9 @@ def provider_jobs(settings, store, *, clock=lambda: datetime.now(UTC)):
                 per_page=20,
                 max_pages=1,
                 lock=nullcontext,
+                scheduled=True,
             )
-            return {"summaries": result["persisted"], "window_days": 7}
+            return {**result, "summaries": result["persisted"], "window_days": 7}
 
         jobs["strava"] = strava
 

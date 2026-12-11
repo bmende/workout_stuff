@@ -59,11 +59,11 @@ def test_strava_oauth_refresh_queries_pagination_and_sync(tmp_path):
 
     store = Store(tmp_path / "coaching.sqlite3")
     store.migrate()
-    assert client.incremental_sync(store) == 1
-    assert client.incremental_sync(store) == 1
+    with pytest.raises(strava.StravaError, match="Use sync_strava"):
+        client.incremental_sync(store)
     with store.connection() as db:
-        assert db.execute("SELECT COUNT(*) FROM source_records").fetchone()[0] == 1
-    assert store.get_state("strava_sync")["after"] == 1735725300
+        assert db.execute("SELECT COUNT(*) FROM source_records").fetchone()[0] == 0
+    assert store.get_state("strava_sync") is None
 
 
 class ScriptedHttp:

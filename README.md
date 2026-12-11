@@ -199,6 +199,7 @@ coaching strava activities --start 2025-01-01 --end 2025-03-31
 coaching strava activity ACTIVITY_ID
 coaching strava streams ACTIVITY_ID --keys time,distance,heartrate
 coaching strava sync --start YYYY-MM-DD --end YYYY-MM-DD
+coaching strava drain
 coaching coros authorize
 coaching coros tools
 coaching coros activities --start YYYY-MM-DD --end YYYY-MM-DD
@@ -220,6 +221,9 @@ Strava activity queries take either, both, or neither UTC date bound (inclusive)
 `--limit` caps the total results (1–50, default 10), even with `--pages` greater
 than 1. Queries have no 31-day cutoff. Explicit `strava sync` requires both dates,
 allows at most 31 days, and defaults to 20 activities per page and one page.
+Repeat the same bounds and page size to resume partial discovery; `strava drain`
+processes due detail and stream jobs without discovery. Sync reports observed
+coverage and outstanding jobs separately, not exhaustive history.
 Strava query output may contain private health/location data; do not share it
 publicly. See [acquisition progress](docs/acquisition-progress.md) for bounds and
 remaining limitations. After an interrupted COROS FIT import, an operator can call
