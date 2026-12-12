@@ -1,129 +1,23 @@
-"""Synthetic acquisition-to-review coverage: no real credentials or provider traffic."""
+"""Matching integration with arrivals, refreshes, and reconciliation."""
 
-import base64
-import json
-import struct
-from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, date, datetime, timedelta
+from datetime import datetime, timedelta
 from functools import partial
-from threading import Event
-from types import SimpleNamespace
 
-import httpx
 import pytest
-from test_coros_commands import TOOLS
+from _matching_support import LABEL, REMOTE_ID, TITLE, coros, links, pair, strava
+from _matching_support import local as local
 from test_match_suggestions import promote_summary
-from test_normalized_evidence import START, definition, stream, workout_fit
-from test_storage_safety import _fit_crc
+from test_normalized_evidence import START
 
-from coaching import match_service, match_work, provider_jobs, storage
+from coaching import match_service, match_work
 from coaching.cli import main
-from coaching.coros_commands import CorosCommands
-from coaching.coros_queue import sync_coros
 from coaching.locks import exclusive_lock
 from coaching.match_decisions import review
 from coaching.match_output import current_listing
 from coaching.match_work import drain_matching
 from coaching.match_work_schema import DIRTY
-from coaching.oauth import TokenStore
 from coaching.storage import Store
-from coaching.strava import StravaClient
 from coaching.strava_commands import refresh_strava_components, sync_strava
-from coaching.sync import Scheduler
-
-NOW = datetime(2025, 1, 2, tzinfo=UTC)
-LABEL = 'synthetic-private-coros-label'
-TITLE = 'synthetic-private-workout-title'
-REMOTE_ID = 7891234567
-
-
-def ride_fit():
-    stamp = 1104624000
-    u32, u8, enum = (4, 0x86), (1, 0x02), (1, 0x00)
-    data = definition(0, 20, [(253, *u32), (5, *u32), (3, *u8)])
-    data += definition(1, 21, [(253, *u32), (0, *enum), (1, *enum)])
-    data += definition(2, 18, [(2, *u32), (253, *u32), (7, *u32), (8, *u32),
-                              (9, *u32), (5, *enum), (6, *enum)])
-    data += b'\x01' + struct.pack('<IBB', stamp, 0, 0)
-    for i in range(121):
-        data += b'\x00' + struct.pack('<IIB', stamp + i, i * 500, 120)
-    data += b'\x01' + struct.pack('<IBB', stamp + 120, 0, 4)
-    data += b'\x02' + struct.pack('<IIIIIBB', stamp, stamp + 120, 120000, 120000, 60000, 2, 7)
-    header = struct.pack('<BBHI4s', 14, 0x10, 0x100, len(data), b'.FIT')
-    body = header + struct.pack('<H', _fit_crc(header)) + data
-    return body + struct.pack('<H', _fit_crc(body))
-
-
-@pytest.fixture
-def local(tmp_path, monkeypatch):
-    (tmp_path / 'raw').mkdir(mode=0o700)
-    (tmp_path / 'tmp').mkdir(mode=0o700)
-    (tmp_path / 'tokens').mkdir(mode=0o700)
-    (tmp_path / 'tokens/coros-mcp.json').touch()
-    (tmp_path / 'raw/coros-mcp-tools.json').write_text(json.dumps({'tools': TOOLS}))
-    store = Store(tmp_path / 'coaching.sqlite3')
-    store.migrate()
-    calls = []
-    controls = dict(hr=120, stream_status=200, start=START, discovery_status=200, bad_fit=False)
-    meta = dict(id=REMOTE_ID, sport_type='Ride', elapsed_time=120, moving_time=120,
-                distance=600, trainer=False, name=TITLE)
-
-    def http(request):
-        path = request.url.path
-        calls.append(path)
-        assert request.method == 'GET'
-        data = dict(meta, start_date=controls['start'])
-        if path.endswith('/athlete/activities'):
-            return httpx.Response(controls['discovery_status'], json=[data])
-        if path.endswith(f'/activities/{REMOTE_ID}'):
-            return httpx.Response(200, json=data)
-        assert path.endswith(f'/activities/{REMOTE_ID}/streams')
-        values = dict(time=stream(list(range(121))), moving=stream([True] * 121),
-                      distance=stream([i * 5 for i in range(121)]),
-                      heartrate=stream([controls['hr']] * 121))
-        return httpx.Response(controls['stream_status'], json=values)
-
-    tokens = TokenStore(tmp_path / 'tokens/strava.json')
-    tokens.save('strava', {'access_token': 'synthetic-private-token', 'expires_at': 9_999_999_999})
-    transport = httpx.Client(transport=httpx.MockTransport(http))
-    client = StravaClient('fixture', 'fixture', tokens, transport)
-
-    def invoke(operation):
-        calls.append(operation.tool_name)
-        if operation.tool_name == 'querySportRecords':
-            records = ([{'labelId': 'first-bad', 'sportType': 200}] if controls['bad_fit'] else [])
-            return {'structuredContent': {'activities': [*records,
-                    {'labelId': LABEL, 'sportType': 200}]}}
-        assert operation.tool_name == 'downloadActivityFitFiles'
-        label = operation.arguments['labelId']
-        data = workout_fit(developer_clock='compressed') if label == 'first-bad' else ride_fit()
-        return {'content': [{'type': 'resource', 'resource': {
-            'mimeType': 'application/octet-stream', 'blob': base64.b64encode(data).decode(),
-        }}]}
-
-    monkeypatch.setattr(provider_jobs, 'StravaClient', lambda *args: client)
-    monkeypatch.setattr(provider_jobs, 'invoke_coros_operation',
-                        lambda _, operation, **kw: invoke(operation))
-    return store, client, invoke, controls, calls
-
-
-def strava(store, client):
-    return sync_strava(client, store, after=1735516800, before=1735776000,
-                       lock=partial(exclusive_lock, store.path.parent / '.writer.lock'))
-
-
-def coros(store, invoke):
-    commands = CorosCommands(store.path.parent, store, invoke)
-    return sync_coros(commands, start=date(2025, 1, 1), end=date(2025, 1, 2))
-
-
-def pair(store):
-    return current_listing(store)['assessments'][0]
-
-
-def links(store):
-    with store.connection() as db:
-        return db.execute('SELECT count(*) FROM source_links').fetchone()[0]
 
 
 @pytest.mark.parametrize('first', ['strava', 'coros'])
@@ -140,33 +34,6 @@ def test_manual_arrival_orders_produce_detailed_current_suggestion(local, first,
     assert main(['--data-dir', str(store.path.parent), 'matches', 'list']) == 0
     out = capsys.readouterr().out
     assert all(secret not in out for secret in (LABEL, TITLE, str(REMOTE_ID), 'snapshot', 'sha256'))
-
-
-def test_scheduled_sync_isolates_compressed_fit_and_drains_under_cooldown(local, capsys):
-    store, _, _, controls, calls = local
-    controls['bad_fit'] = True
-    directory = store.path.parent
-    scheduler = Scheduler(store, directory / '.writer.lock', clock=lambda: NOW)
-    settings = SimpleNamespace(data_dir=directory, strava_client_id='synthetic',
-                               strava_client_secret='synthetic', token_path=directory / 'unused')
-    jobs = provider_jobs.provider_jobs(settings, store, clock=lambda: NOW)
-    # Enable only in this ephemeral test database to exercise the due callbacks.
-    scheduler.set_enabled('coros', True)
-    scheduler.set_enabled('strava', True)
-    result = scheduler.run_due(jobs, include_reports=True)
-    assert result['matching']['evidence']['unsupported_fit_timestamp'] >= 1
-    assert all('matching' not in result[p]['report'] for p in ('strava', 'coros'))
-    assert result['strava']['outcome'] == 'ok'
-    assert pair(store)['confidence'] == 'high' and links(store) == 0
-    with store.connection() as db:
-        db.execute("UPDATE match_work SET state='processing', attempts=2 WHERE source_id=1")
-    previous = list(calls)
-    result = scheduler.run_due(jobs, include_reports=True)
-    assert result['strava'] == result['coros'] == 'not_due'
-    assert result['matching']['processed'] == 1 and calls == previous
-    assert main(['--data-dir', str(directory), 'matches', 'work']) == 0
-    out = capsys.readouterr().out
-    assert 'unsupported_fit_timestamp' in out and 'first-bad' not in out
 
 
 def test_refresh_rejection_and_loss_of_current_head(local, monkeypatch):
@@ -227,22 +94,6 @@ def test_preexisting_reconcile_cursor_and_failed_discovery(local, monkeypatch):
     assert result['provider_failure'] and result['matching']['exhausted'] == 1
     assert result['matching']['processed'] == 1
     assert pair(store)['assessment_status'] == 'stale' and links(store) == 0
-
-
-def test_schema_12_migration_is_additive_without_unbounded_seeding(tmp_path, monkeypatch):
-    store = Store(tmp_path / 'coaching.sqlite3')
-    with monkeypatch.context() as legacy:
-        legacy.setattr(storage, 'SCHEMA_VERSION', 11)
-        store.migrate()
-        source = store.upsert_source('strava', '1', {'id': 1})
-    store.migrate()
-    with store.connection() as db:
-        assert db.execute('SELECT count(*) FROM match_work').fetchone()[0] == 0
-        assert db.execute('SELECT max(version) FROM schema_migrations').fetchone()[0] == 13
-    assert drain_matching(store, limit=1, reconcile=True)['processed'] == 1
-    with store.connection() as db:
-        row = db.execute('SELECT source_id,state,evidence_state FROM match_work').fetchone()
-        assert tuple(row) == (source, 'complete', 'no_current_input')
 
 
 def test_known_pair_cursor_resumes_outside_search_window(local, monkeypatch):
@@ -328,67 +179,6 @@ def test_default_candidate_overflow_invalidates_original_before_drain(local):
     assert all(i['assessment_status'] != 'stale' for i in items)
 
 
-@pytest.mark.parametrize('command', ['drain', 'reconcile'])
-def test_matching_cli_cannot_migrate_under_contention(tmp_path, monkeypatch, capsys, command):
-    store = Store(tmp_path / 'coaching.sqlite3')
-    with monkeypatch.context() as legacy:
-        legacy.setattr(storage, 'SCHEMA_VERSION', 11)
-        store.migrate()
-    args = ['--data-dir', str(tmp_path), 'matches', command]
-    assert main([*args, '--limit', '21']) == 1
-    capsys.readouterr()
-    entered, release = Event(), Event()
-
-    def hold():
-        with exclusive_lock(tmp_path / '.writer.lock'):
-            entered.set()
-            assert release.wait(5)
-
-    with ThreadPoolExecutor() as pool:
-        worker = pool.submit(hold)
-        try:
-            assert entered.wait(5)
-            assert main(args) == 0
-            assert json.loads(capsys.readouterr().out) == {'stop': 'locked'}
-            with store.connection() as db:
-                assert db.execute('SELECT max(version) FROM schema_migrations').fetchone()[0] == 11
-        finally:
-            release.set()
-        worker.result()
-    assert main(args) == 0
-    with store.connection() as db:
-        assert db.execute('SELECT max(version) FROM schema_migrations').fetchone()[0] == 13
-
-
-def test_schema11_terminal_streams_stay_invalid_after_reset(local, monkeypatch):
-    from coaching.strava_commands import reset_strava_components
-
-    store, client, _, controls, _ = local
-    legacy = Store(store.path.with_name('legacy.sqlite3'))
-    lock = partial(exclusive_lock, store.path.parent / '.writer.lock')
-    with monkeypatch.context() as old:
-        old.setattr(storage, 'SCHEMA_VERSION', 11)
-        legacy.migrate()
-    strava(legacy, client)
-    controls['stream_status'] = 404
-    refresh_strava_components(client, legacy, source_ids=[1], components=['streams'], lock=lock)
-    legacy.migrate()
-    reset_strava_components(legacy, source_ids=[1], components=['streams'], lock=lock)
-    assert drain_matching(legacy, reconcile=True)['evidence'] == {'no_current_input': 1}
-    with legacy.connection() as db:
-        old_id = db.execute("SELECT fetch_id FROM strava_last_good_fetches "
-                            "WHERE component='streams'").fetchone()[0]
-        db.execute("DELETE FROM strava_last_good_fetches WHERE component='streams'")
-        db.execute("INSERT INTO strava_last_good_fetches VALUES (1,'streams',?)", (old_id,))
-        assert db.execute('SELECT count(*) FROM match_strava_head').fetchone()[0] == 0
-        db.execute("DELETE FROM strava_last_good_fetches WHERE component='streams'")
-    controls['stream_status'] = 200
-    result = sync_strava(client, legacy, drain_only=True, lock=lock)
-    assert result['matching']['evidence'] == {'detailed': 1}
-    with legacy.connection() as db:
-        assert db.execute('SELECT count(*) FROM match_strava_invalidations').fetchone()[0] == 0
-
-
 def test_manual_narrow_assessment_and_third_party_links(local):
     store, client, invoke, _, _ = local
     strava(store, client)
@@ -443,50 +233,6 @@ def test_reconcile_preserves_work_and_generation_finishes_partial_then_retries(l
     cursors = [cursor for ident, cursor in calls if ident == source]
     assert cursors[:2] == [99, 0]
     assert any(i['assessment_status'] == 'current' for i in current_listing(store)['assessments'])
-
-
-def test_scheduler_one_budget_and_local_error_isolation(local, monkeypatch):
-    store, _, _, _, _ = local
-    directory = store.path.parent
-    scheduler = Scheduler(store, directory / '.writer.lock', clock=lambda: NOW)
-    scheduler.set_enabled('coros', True)
-    scheduler.set_enabled('strava', True)
-    for i in range(100, 110):
-        store.upsert_source('strava', str(i), {'id': i})
-    step = match_work._step
-
-    def fail_one(namespace, job):
-        if job['source_id'] == 1:
-            raise RuntimeError(TITLE)
-        return step(namespace, job)
-
-    monkeypatch.setattr(match_work, '_step', fail_one)
-    settings = SimpleNamespace(data_dir=directory, strava_client_id='synthetic',
-                               strava_client_secret='synthetic', token_path=directory / 'unused')
-    jobs = provider_jobs.provider_jobs(settings, store, clock=lambda: NOW)
-    result = scheduler.run_due(jobs, include_reports=True)
-    assert result['matching']['admitted'] == 8 and result['matching']['more']
-    assert result['matching']['errors'] == 1 and result['matching']['processed'] == 7
-    assert TITLE not in json.dumps(result)
-    assert all(result[p]['outcome'] == 'ok' for p in jobs)
-    assert all(scheduler.status()[p]['retry_count'] == 0 for p in jobs)
-    monkeypatch.setattr(match_work, 'drain_matching', lambda *_: {'stop': 'storage_unavailable'})
-    result = scheduler.run_due(jobs, include_reports=True)
-    assert result == {'coros': 'not_due', 'strava': 'not_due',
-                      'matching': {'stop': 'storage_unavailable'}}
-
-
-def test_manual_local_failure_cannot_replace_provider_failure(local, monkeypatch):
-    store, client, _, controls, _ = local
-    controls['discovery_status'] = 500
-
-    def fail(_):
-        raise RuntimeError(TITLE)
-
-    monkeypatch.setattr(match_work, 'drain_matching', fail)
-    report = strava(store, client)
-    assert report['provider_failure'] and report['matching'] == {'stop': 'processing_error'}
-    assert TITLE not in json.dumps(report)
 
 
 def test_refresh_and_pending_both_advance_under_eight_arrivals_per_run(local):
@@ -569,22 +315,6 @@ def test_reconcile_unchanged_unverified_fit_does_not_churn_pool(local, monkeypat
         assert drain_matching(store, reconcile=True)['evidence']['unverified_fit'] == 1
         with store.connection() as db:
             assert match_work.generation(db) == revision
-
-
-def test_evidence_cli_checks_bounds_and_lock_before_migration(tmp_path, monkeypatch, capsys):
-    store = Store(tmp_path / 'coaching.sqlite3')
-    with monkeypatch.context() as legacy:
-        legacy.setattr(storage, 'SCHEMA_VERSION', 11)
-        store.migrate()
-    args = ['--data-dir', str(tmp_path), 'evidence', 'buildlocal', '1', '--strava-snapshot']
-    with pytest.raises(SystemExit):
-        main([*args, '9223372036854775808'])
-    capsys.readouterr()
-    with exclusive_lock(tmp_path / '.writer.lock'), ThreadPoolExecutor() as pool:
-        assert pool.submit(main, [*args, '1']).result(timeout=5) == 1
-        assert 'Local review failed' in capsys.readouterr().err
-    with store.connection() as db:
-        assert db.execute('SELECT max(version) FROM schema_migrations').fetchone()[0] == 11
 
 
 def test_legacy_marker_store_writes_invalidate_third_party_pair(local):
