@@ -7,8 +7,9 @@ from sqlite3 import Error as SQLiteError
 
 from .config import Settings
 from .evidence_service import build_evidence
+from .match_decisions import review, valid_token
 from .match_output import listing, show
-from .match_service import MAX_CANDIDATES, _id, assess
+from .match_service import MAX_CANDIDATES, MatchError, _id, assess
 from .storage import Store
 
 
@@ -21,6 +22,12 @@ def _local_id(value):
     if not value.isascii() or not value.isdecimal() or len(value) > 19 or not _id(int(value)):
         raise argparse.ArgumentTypeError("expected a positive local ID")
     return int(value)
+
+
+def _token(value):
+    if not valid_token(value):
+        raise argparse.ArgumentTypeError("expected a local preview token")
+    return value
 
 
 def add_arguments(sub):
@@ -36,6 +43,19 @@ def add_arguments(sub):
     assess_parser = actions.add_parser("assess", help="explicitly assess one local source")
     assess_parser.add_argument("source", type=_local_id, metavar="SOURCE_ID")
     assess_parser.add_argument("--limit", type=_local_id, default=MAX_CANDIDATES)
+
+    for action, target, option in (
+        ("confirm", "ASSESSMENT_ID", "--primary"), ("reject", "ASSESSMENT_ID", None),
+        ("unlink", "SOURCE_ID", "--replacement"), ("primary", "ACTIVITY_ID", "--source"),
+    ):
+        parser = actions.add_parser(action, help=f"preview or explicitly apply {action}")
+        parser.add_argument("id", type=_local_id, metavar=target)
+        parser.add_argument("--apply", type=_token, metavar="PREVIEW_TOKEN")
+        if option:
+            parser.add_argument(option, dest="option", type=_local_id, metavar="SOURCE_ID",
+                                required=action == "primary")
+        else:
+            parser.set_defaults(option=None)
 
     evidence = sub.add_parser("evidence", help="normalize selected retained local inputs")
     evidence.error = _LocalParser.error.__get__(evidence)
@@ -64,10 +84,16 @@ def run(args):
             output = assess(store, args.source, limit=args.limit)
         elif args.match_action == "list":
             output = listing(store, limit=args.limit, before=args.before, source=args.source)
-        else:
+        elif args.match_action == "show":
             output = show(store, args.id)
+        else:
+            output = review(store, args.match_action, args.id, option=args.option, apply=args.apply)
         print(json.dumps(output, ensure_ascii=True, allow_nan=False))
         return 0
+    except MatchError as exc:
+        # MatchError messages are fixed, local diagnostics without interpolated inputs.
+        print(f"Local review failed: {exc}", file=sys.stderr)
+        return 1
     except (SQLiteError, OSError, ValueError, TypeError, RuntimeError, OverflowError):
         print("Local review failed: invalid input, missing evidence, or unavailable storage",
               file=sys.stderr)

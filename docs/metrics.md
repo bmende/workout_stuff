@@ -78,6 +78,11 @@ for distance progression (m/s) and heart rate (bpm). Missing coverage is uncerta
 not disagreement. Confidence bands are heuristics, not probabilities. See the
 [matching rules](acquisition-progress.md#schema-10-bounded-local-match-suggestions).
 
-Sport totals keep explicit run, outdoor ride, virtual ride, e-bike ride, and
-unknown classes separate. Records from different sources are only consolidated
-after a user-confirmed link; suggestions never silently merge totals.
+Sport totals count each active canonical once, keeping run, outdoor ride, virtual
+ride, e-bike ride, and unknown classes separate. `distance_m` sums known distances
+only, and is `null` if the class has no measured distances. `unknown_distance_count`
+counts activities excluded from that sum; a measured zero is not unknown. A
+match-created canonical stops counting when its last source is removed; standalone
+and legacy canonicals retain their counting status. Unresolved source records remain
+in the source inventory and are not extra canonical activities: totals describe
+reconciled history, not everything recorded by the providers.

@@ -97,10 +97,12 @@ def test_inventory_privacy_provenance_and_authoritative_links(inventory):
         "strava", "PRIVATE-EXTERNAL-ID", raw, sport="Run", started_at_utc=utc, distance_m=5123.25
     )
     unlinked = store.upsert_source("coros", "PRIVATE-COROS-ID", raw)
-    store.confirm_link(linked, activity)
     digest = "a" * 64
     assert store.store_original_file(digest, "raw/PRIVATE-PATH.fit", "local_fit", 123, "fitdecode")
     with store.connection() as db:
+        # Seed a pre-existing link for the inventory compatibility test.
+        db.execute("INSERT INTO source_links VALUES (?, ?, ?)",
+                   (linked, activity, utc.replace("Z", "+00:00")))
         # The obsolete column is both wrong for a linked row and populated for an unlinked row.
         db.execute("UPDATE source_records SET activity_id = ?", (other,))
         db.execute("UPDATE original_files SET acquired_at = ?", (utc,))

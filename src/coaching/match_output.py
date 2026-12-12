@@ -2,8 +2,9 @@
 
 from math import isfinite
 
+from . import match_service as matching
 from .live_fit import _namespace
-from .match_rules import RULES_VERSION
+from .match_decisions import decision_status
 from .match_service import _SPORTS, _SUBTYPES, MAX_LIST, MatchError, _id, _object
 
 _RESIDUALS = ("utc_start_s", "utc_end_s", "elapsed_s", "timer_or_moving_s", "total_distance_m")
@@ -20,6 +21,7 @@ _CODES = {
 }
 _COLUMNS = """id, source_id, candidate_id, source_normalized_id, candidate_normalized_id,
               source_summary_id, candidate_summary_id, rules_version,
+              source_fingerprint, candidate_fingerprint,
               CASE WHEN length(CAST(result_json AS BLOB)) <= 8192 THEN result_json END AS payload"""
 
 
@@ -28,10 +30,10 @@ def _safe_number(n):
 
 
 def _view(row, details=False):
-    if row["rules_version"] != RULES_VERSION:
-        raise MatchError("Unsupported stored assessment rules")
+    version = row["rules_version"]
     result = _object(row["payload"])
-    view = dict(historical=True, rules_version=RULES_VERSION)
+    view = dict(historical=True, rules_version=version if version in (
+        "local-match-v1", matching.RULES_VERSION) else None)
     for key in ("id", "source_id", "candidate_id", "source_normalized_id",
                 "candidate_normalized_id", "source_summary_id", "candidate_summary_id"):
         view[key] = row[key] if _id(row[key]) else None
@@ -85,11 +87,12 @@ def show(store, assessment_id):
     if not _id(assessment_id):
         raise MatchError("Invalid local assessment ID")
     with _namespace(store, store.path.parent) as namespace, namespace.connection() as db:
+        db.execute("BEGIN")
         row = db.execute(f"SELECT {_COLUMNS} FROM match_assessments WHERE id=?",
                          (assessment_id,)).fetchone()
         if row is None:
             raise MatchError("Local assessment not found")
-        return _view(row, details=True)
+        return dict(**_view(row, details=True), decision=decision_status(db, row))
 
 
 def listing(store, *, limit=20, before=None, source=None):
@@ -105,7 +108,10 @@ def listing(store, *, limit=20, before=None, source=None):
         args.append(source)
     predicate = "WHERE " + " AND ".join(where) if where else ""
     with _namespace(store, store.path.parent) as namespace, namespace.connection() as db:
+        db.execute("BEGIN")
         rows = db.execute(f"SELECT {_COLUMNS} FROM match_assessments {predicate} "
                           "ORDER BY id DESC LIMIT ?", (*args, limit + 1)).fetchall()
-        return dict(assessments=[_view(row) for row in rows[:limit]],
+        cache = {}
+        return dict(assessments=[dict(**_view(row), decision=decision_status(db, row, cache))
+                                 for row in rows[:limit]],
                     next_before=rows[limit - 1]["id"] if len(rows) > limit else None)

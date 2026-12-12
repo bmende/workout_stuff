@@ -193,11 +193,23 @@ coaching matches list --source SOURCE_ID
 coaching matches show ASSESSMENT_ID
 ```
 
-Assessment is deliberate and offline. List and show read historical results; they don't
-refresh evidence or create links. Summary-only results are provisional. To normalize one
-retained input without downloading anything, see `coaching evidence buildlocal --help`.
-See [the acquisition guide](docs/acquisition-progress.md#schema-10-bounded-local-match-suggestions)
-for eligibility, search limits, and how to interpret the heuristic confidence bands.
+Assessment is deliberate and offline. List and show display historical results alongside
+current decision status; they don't refresh evidence or create links. Summary-only results
+are provisional. To normalize a retained input offline, see `coaching evidence buildlocal --help`.
+
+```sh
+coaching matches confirm ASSESSMENT_ID                    # preview only
+coaching matches confirm ASSESSMENT_ID --apply PREVIEW_TOKEN
+coaching matches reject ASSESSMENT_ID                     # preview only
+coaching matches unlink SOURCE_ID --replacement SOURCE_ID # only when replacing the primary
+coaching matches primary ACTIVITY_ID --source SOURCE_ID   # explicitly change the primary
+```
+
+For each action, repeat the same command and options with `--apply PREVIEW_TOKEN` after
+reviewing the output. `confirm` accepts `--primary SOURCE_ID` only for a new canonical;
+attachments never change existing values. `unlink` needs no replacement when removing a
+non-primary or the last source. See the [decision and lifecycle guide](docs/acquisition-progress.md#schema-11-guarded-match-decisions-and-canonical-lifecycle)
+for stale previews, rejection history, and totals.
 
 ## Current commands
 

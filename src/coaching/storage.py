@@ -21,6 +21,7 @@ from .acquisition_storage import (
     record_component,
 )
 from .coros_queue_schema import MIGRATION_8, migrate_legacy_coro_jobs
+from .decision_schema import MIGRATION_11
 from .evidence_schema import MIGRATION_9
 from .fit_storage import MIGRATION_3
 from .live_fit_schema import MIGRATION_4, MIGRATION_5
@@ -28,7 +29,7 @@ from .match_schema import MIGRATION_10
 from .sqlite_ids import next_positive_rowid_sql
 from .strava_queue_schema import MIGRATION_6, MIGRATION_7
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 INVENTORY_DEFAULT_LIMIT = 20
 INVENTORY_MAX_LIMIT = 100
 _MAX_SQLITE_INTEGER = (1 << 63) - 1
@@ -84,7 +85,7 @@ CREATE TABLE IF NOT EXISTS sync_attempts (
 _MIGRATIONS = {
     1: _MIGRATION_1, 2: MIGRATION_2, 3: MIGRATION_3,
     4: MIGRATION_4, 5: MIGRATION_5, 6: MIGRATION_6, 7: MIGRATION_7, 8: MIGRATION_8,
-    9: MIGRATION_9, 10: MIGRATION_10,
+    9: MIGRATION_9, 10: MIGRATION_10, 11: MIGRATION_11,
 }
 
 
@@ -318,16 +319,6 @@ class Store:
             )
             return int(cursor.lastrowid)
 
-    def confirm_link(self, source_record_id: int, activity_id: int) -> None:
-        with self.connection() as db:
-            db.execute(
-                """INSERT INTO source_links(source_record_id, activity_id, confirmed_at)
-                VALUES (?, ?, ?)
-                ON CONFLICT(source_record_id) DO UPDATE SET
-                    activity_id=excluded.activity_id, confirmed_at=excluded.confirmed_at""",
-                (source_record_id, activity_id, utc_now()),
-            )
-
     def _inventory_page(self, query: str, limit: int, offset: int) -> list[dict]:
         if not isinstance(limit, int) or not 1 <= limit <= INVENTORY_MAX_LIMIT:
             raise ValueError(f"limit must be an integer from 1 to {INVENTORY_MAX_LIMIT}")
@@ -371,21 +362,22 @@ class Store:
             offset,
         )
 
-    def sport_totals(self) -> dict[str, dict[str, float | int]]:
-        """Totals count only confirmed links once; unlinked records remain separate."""
+    def sport_totals(self) -> dict[str, dict[str, float | int | None]]:
+        """Count each active canonical once; standalone and legacy rows remain active."""
         with self.connection() as db:
             rows = db.execute(
-                """SELECT a.sport_class,
+                """SELECT CASE WHEN a.sport_class IN ('run', 'outdoor_ride', 'virtual_ride',
+                                                       'ebike_ride') THEN a.sport_class
+                               ELSE 'unknown' END AS sport,
                     COUNT(*) AS count,
-                    COALESCE(SUM(a.distance_m), 0) AS distance_m
-                FROM activities AS a
-                GROUP BY a.sport_class
-                ORDER BY a.sport_class"""
+                    COUNT(*) - COUNT(a.distance_m) AS unknown_distance_count,
+                    SUM(a.distance_m) AS distance_m
+                FROM activities AS a LEFT JOIN canonical_lifecycle c ON c.activity_id=a.id
+                WHERE c.active IS NOT 0
+                GROUP BY sport ORDER BY sport"""
             ).fetchall()
-        return {
-            row["sport_class"]: {"count": row["count"], "distance_m": row["distance_m"]}
-            for row in rows
-        }
+        return {row["sport"]: {key: row[key] for key in (
+            "count", "distance_m", "unknown_distance_count")} for row in rows}
 
     def set_state(self, key: str, value: dict) -> None:
         with self.connection() as db:

@@ -266,6 +266,9 @@ explicit review if no hard eligibility conflict exists.
 
 ## 5. Review and guarded application
 
+See the [schema 11 implementation guide](acquisition-progress.md#schema-11-guarded-match-decisions-and-canonical-lifecycle)
+for the implemented commands, token behavior, and lifecycle policy.
+
 Commands: `matches list`, `matches show ID`, `matches confirm ID`, `matches reject ID`.
 Confirmation previews exact proposed canonical values, primary, source associations
 and conflicts. Explicit apply is bound to the previewed assessment/proposal.

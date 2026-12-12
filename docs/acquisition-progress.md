@@ -243,6 +243,74 @@ along with a runnable container persistence check. Container execution
 remains unverified where the daemon is unavailable. Scheduled acquisition has
 offline coverage only and remains disabled.
 
+## Schema 11: guarded match decisions and canonical lifecycle
+
+Run `coaching init` to migrate an existing store. `matches confirm ASSESSMENT_ID`,
+`matches reject ASSESSMENT_ID`, `matches unlink SOURCE_ID`, and
+`matches primary ACTIVITY_ID --source SOURCE_ID` preview without making a decision.
+Repeat the same command and options with `--apply PREVIEW_TOKEN` to apply it. The
+preview shows the reviewed assessment (for pair decisions), associations, and exact
+canonical values, primary, and provenance before and after the proposed change.
+
+Apply takes the shared writer lock and rebuilds the proposal in an immediate SQLite
+transaction. Tokens bind to this store and command, the selected pair's current
+semantic matching inputs, the assessment and rules, and the reviewed canonical
+state and membership. A fresh assessment is needed after relevant pair evidence,
+rules or pair links change; if only the canonical proposal changes, preview again.
+An identical or irrelevant refresh does not invalidate the token as long as the
+current usable matching inputs remain equivalent. Assessment confidence and ambiguity
+describe the historical candidate search, not a fresh search for other candidates.
+Hard contradictions cannot be overridden, and the command cannot move a linked source
+or join two canonicals. Replaying a successfully applied token returns its original
+receipt without another write; confirmation replay requires its original links to
+remain in place. If a fresh assessment shows that both sources already belong to
+one canonical, it is not actionable: there is no new preview token or receipt.
+
+Decision history is append-only. List/show report the selected assessment alongside
+current decision status and the prior rejection ID if present. Rejection is keyed to
+the pair (in either direction) and semantic evidence, not fetch time, title, GPS,
+power, or assessment/rules version. Rules-only reassessment keeps the rejection.
+Changed evidence requires reassessment and is labeled reopened if still eligible;
+returning to previously rejected evidence restores its rejection. Neither assessment
+nor acquisition automatically applies a decision.
+
+For a new canonical, primary selection prefers the source with more available
+canonical fields (known sport class, UTC start, measured distance), then usable
+normalized evidence over summary evidence, then the smaller local source ID. Use
+`confirm --primary SOURCE_ID` to override that choice, not eligibility. Values come
+from the primary alone; known values record the local source and matching fingerprint,
+and unknowns aren't filled from the other source. Attaching to an existing canonical
+leaves its primary, values and provenance unchanged. To update them, use the separate
+`matches primary` preview/apply command with a linked source.
+
+Unlinking a non-primary leaves the values alone. Unlinking a primary with sources
+remaining requires `--replacement SOURCE_ID`, and previews that source's values. Last
+unlink deactivates a match-created canonical but keeps the row, immutable decisions,
+provider evidence and original files. Legacy/standalone canonicals remain active and
+keep their original values when there is no replacement. Schema 11 does not infer
+primaries or rewrite legacy associations. Legacy assessments with invalid source IDs
+cannot be listed, shown, or applied. Unrecognized or malformed legacy canonical
+values cannot be printed as exact proposals; review refuses them rather than exposing
+arbitrary text. See [sport totals](metrics.md) for counting and unknown distance.
+
+With SQLite foreign keys enabled, the schema requires every non-null primary to
+be a member of its canonical at commit. A match-created active canonical must have
+a primary; an inactive canonical must be match-created, with neither a primary
+nor source links. The service can update links and primary together inside one
+transaction. SQL checks receipt roles and verifies pair and evidence references
+against the immutable assessment. For unlink receipts, SQL checks the post-delete
+state: the source exists and is now unlinked. It cannot prove that the source ever
+belonged to the activity named in the receipt.
+
+The guarded decision service verifies the token against the current preview,
+recomputes eligibility where applicable, and verifies the reviewed values and
+provenance. For an unlink it verifies the source's exact current canonical
+membership, removes that association, and records the actual prior canonical in
+one transaction under the shared writer lock. Direct SQL decision writes are
+unsupported: database constraints do not authenticate tokens, reviewed values,
+or prior unlink membership. Receipt replay trusts the stored receipt as a record
+written by the service; it does not authenticate manually inserted rows.
+
 ## Schema 10: bounded local match suggestions
 
 `coaching matches assess SOURCE_ID` explicitly records cross-provider assessments for one
@@ -251,7 +319,8 @@ historical results, not a live queue of current suggestions. Use `list --source 
 for assessments initiated from that source, and `--before ASSESSMENT_ID` to page backwards.
 `coaching evidence buildlocal SOURCE_ID --strava-snapshot SNAPSHOT_ID` or
 `--coros-fit-acquisition ACQUISITION_ID` normalizes one explicitly selected retained input.
-These commands don't fetch, link, merge, reject, or load provider credentials.
+Assessment, list, show, and evidence build don't fetch, link, merge, reject, or load
+provider credentials. The schema 11 decision commands above are separate.
 
 The search uses indexed UTC starts from immutable summary and normalized evidence within
 ±300 seconds, plus existing same-canonical links. It validates search hits against the same
