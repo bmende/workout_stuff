@@ -41,6 +41,28 @@ class CorosConnectionError(RuntimeError):
     """A non-sensitive error suitable for terminal output."""
 
 
+class CorosAuthError(CorosConnectionError):
+    """Stored authorization is missing or rejected."""
+
+
+class CorosSchemaError(CorosConnectionError):
+    """The approved operation does not match the advertised schema."""
+
+
+class CorosCooldown(CorosConnectionError):
+    def __init__(self, *, seconds=900, retry_at=None):
+        super().__init__('COROS provider cooldown is active')
+        self.seconds, self.retry_at = seconds, retry_at
+
+
+async def _check_rate_response(response):
+    if response.status_code == 429:
+        from .strava import _retry_after_seconds
+
+        delay = _retry_after_seconds(response.headers.get('Retry-After'), now=time.time())
+        raise CorosCooldown(seconds=900 if delay is None else max(1, delay))
+
+
 APPROVED_OPERATION_TOOLS = frozenset(
     {
         "querySportRecords",
@@ -161,13 +183,13 @@ class PrivateConnectionStore:
             or state.get("resource") != self._metadata.resource
             or state.get("issuer") != self._metadata.issuer
         ):
-            raise CorosConnectionError(
+            raise CorosAuthError(
                 "stored COROS credentials belong to a different authorization server"
             )
         if not isinstance(state.get("token"), (dict, type(None))) or not isinstance(
             state.get("client"), (dict, type(None))
         ):
-            raise CorosConnectionError("stored COROS credentials are invalid")
+            raise CorosAuthError("stored COROS credentials are invalid")
         return state
 
     def _save(self, state: dict[str, Any]) -> None:
@@ -356,9 +378,12 @@ class McpSdkProtocol:
 
     async def discover(self, endpoint: str) -> OAuthMetadata:
         async with self.httpx.AsyncClient(
-            follow_redirects=False, timeout=self.timeout_seconds
+            follow_redirects=False, timeout=self.timeout_seconds,
+            event_hooks={'response': [_check_rate_response]},
         ) as client:
             response = await client.get(endpoint)
+            if response.status_code == 403:
+                raise CorosAuthError('COROS authorization was rejected')
             challenge = response.headers.get("WWW-Authenticate", "")
             marker = 'resource_metadata="'
             if response.status_code != 401 or marker not in challenge:
@@ -429,7 +454,7 @@ class McpSdkProtocol:
         without a browser or network; the CLI always uses the loopback callback.
         """
         if not store.has_tokens() and not interactive:
-            raise CorosConnectionError(
+            raise CorosAuthError(
                 "COROS authorization is required; run the interactive authorization command"
             )
         callback = (
@@ -510,16 +535,36 @@ class McpSdkProtocol:
             ):
                 raise CorosConnectionError("COROS bearer tokens cannot cross resource boundaries")
 
+        cooldown = None
+        rejected = False
+
+        async def check_response(response):
+            nonlocal cooldown, rejected
+            try:
+                await _check_rate_response(response)
+            except CorosCooldown as exc:
+                cooldown = exc
+                raise
+            if not interactive and str(response.request.url) == endpoint:
+                if response.status_code == 403:
+                    rejected = True
+                    raise CorosAuthError('COROS authorization was rejected')
+                if response.status_code == 401:
+                    rejected = True  # SDK may still refresh and retry.
+                elif 200 <= response.status_code < 300:
+                    rejected = False
+
         if http_client is None:
             http_client = self.httpx.AsyncClient(
                 auth=provider,
                 follow_redirects=False,
                 timeout=self.timeout_seconds,
-                event_hooks={"request": [validate_request]},
+                event_hooks={"request": [validate_request], "response": [check_response]},
             )
         else:
             http_client.auth = provider
             http_client.event_hooks.setdefault("request", []).append(validate_request)
+            http_client.event_hooks.setdefault('response', []).append(check_response)
         try:
             if callback:
                 callback.start()
@@ -530,15 +575,24 @@ class McpSdkProtocol:
                     _,
                 ):
                     async with self.ClientSession(read, write) as session:
+                        from pydantic import ValidationError as ModelValidationError
+
                         initialized = await session.initialize()
                         tools: list[dict[str, Any]] = []
                         cursor: str | None = None
                         for _ in range(_MAX_TOOL_PAGES):
-                            page = (
-                                await session.list_tools(cursor=cursor)
-                                if cursor
-                                else await session.list_tools()
-                            )
+                            try:
+                                page = await session.list_tools(cursor=cursor)
+                            except Exception as exc:
+                                # The SDK validates the tool inventory before returning it.
+                                if isinstance(exc, ModelValidationError) or (
+                                    isinstance(exc, ExceptionGroup)
+                                    and exc.split(ModelValidationError)[1] is None
+                                ):
+                                    raise CorosSchemaError(
+                                        'COROS advertised an invalid tool inventory'
+                                    ) from None
+                                raise
                             tools.extend(item.model_dump(by_alias=True) for item in page.tools)
                             cursor = page.nextCursor
                             if not cursor:
@@ -551,15 +605,21 @@ class McpSdkProtocol:
                                         and isinstance(item.get("name"), str)
                                     }
                                     if operation.tool_name not in available:
-                                        raise CorosConnectionError(
+                                        raise CorosSchemaError(
                                             "COROS did not advertise the approved operation"
                                         )
                                     from jsonschema import validate
+                                    from jsonschema.exceptions import SchemaError, ValidationError
 
                                     live_tool = next(
                                         t for t in tools if t.get("name") == operation.tool_name
                                     )
-                                    validate(operation.arguments, live_tool["inputSchema"])
+                                    try:
+                                        validate(operation.arguments, live_tool["inputSchema"])
+                                    except (KeyError, SchemaError, ValidationError):
+                                        raise CorosSchemaError(
+                                            'COROS live input schema requires review'
+                                        ) from None
                                     response = await session.call_tool(
                                         operation.tool_name, operation.arguments
                                     )
@@ -568,7 +628,15 @@ class McpSdkProtocol:
                                 if operation is None:
                                     return tools, version
                                 return tools, version, result
-                        raise CorosConnectionError("COROS returned too many tool pages")
+                        raise CorosSchemaError("COROS returned too many tool pages")
+        except (Exception, asyncio.CancelledError) as exc:
+            if cooldown is not None:
+                raise cooldown from None
+            if rejected:
+                raise CorosAuthError('COROS authorization was rejected') from None
+            if isinstance(exc, ExceptionGroup) and exc.subgroup(CorosSchemaError) is not None:
+                raise CorosSchemaError('COROS live input schema requires review') from None
+            raise
         finally:
             if callback:
                 await callback.close()

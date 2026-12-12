@@ -20,12 +20,13 @@ from .acquisition_storage import (
     projected_evidence,
     record_component,
 )
+from .coros_queue_schema import MIGRATION_8, migrate_legacy_coro_jobs
 from .fit_storage import MIGRATION_3
 from .live_fit_schema import MIGRATION_4, MIGRATION_5
 from .sqlite_ids import next_positive_rowid_sql
 from .strava_queue_schema import MIGRATION_6, MIGRATION_7
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 INVENTORY_DEFAULT_LIMIT = 20
 INVENTORY_MAX_LIMIT = 100
 _MAX_SQLITE_INTEGER = (1 << 63) - 1
@@ -80,7 +81,7 @@ CREATE TABLE IF NOT EXISTS sync_attempts (
 """
 _MIGRATIONS = {
     1: _MIGRATION_1, 2: MIGRATION_2, 3: MIGRATION_3,
-    4: MIGRATION_4, 5: MIGRATION_5, 6: MIGRATION_6, 7: MIGRATION_7,
+    4: MIGRATION_4, 5: MIGRATION_5, 6: MIGRATION_6, 7: MIGRATION_7, 8: MIGRATION_8,
 }
 
 
@@ -158,6 +159,8 @@ class Store:
                         connection.execute(sql)
                     if version == 2:
                         backfill_legacy(connection)
+                    if version == 8:
+                        migrate_legacy_coro_jobs(connection)
                     connection.execute(
                         "INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)",
                         (version, utc_now()),
@@ -196,6 +199,7 @@ class Store:
         started_at_utc: str | None = None,
         distance_m: float | None = None,
         connection: sqlite3.Connection | None = None,
+        provenance: dict | None = None,
     ) -> int:
         """Record summary history and maintain the legacy source projection.
 
@@ -206,7 +210,7 @@ class Store:
             with self.connection() as db:
                 return self.upsert_source(
                     provider, external_id, payload, sport=sport, started_at_utc=started_at_utc,
-                    distance_m=distance_m, connection=db,
+                    distance_m=distance_m, connection=db, provenance=provenance,
                 )
         db = connection
         external_id = str(external_id)
@@ -228,7 +232,8 @@ class Store:
                 db, source_id, "summary", payload,
                 matching_inputs=projected_evidence(sport, started_at_utc, distance_m),
                 fetched_at=fetched_at, parser_version=SUMMARY_VERSION,
-                normalizer_version=SUMMARY_VERSION, provenance={"origin": "upsert_source"},
+                normalizer_version=SUMMARY_VERSION,
+                provenance=provenance or {"origin": "upsert_source"},
                 _compatibility_summary=True, _projected_sport=sport,
             )
             if result.status == "success":

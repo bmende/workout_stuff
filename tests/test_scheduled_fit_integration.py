@@ -6,10 +6,11 @@ import json
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
+import pytest
 from test_coros_commands import TOOLS
 from test_storage_safety import minimal_fit
 
-from coaching.coros_commands import CorosCommands
+from coaching.coros_commands import CorosCommandError, CorosCommands
 from coaching.coros_fit import fetch_selected_fit
 from coaching.provider_jobs import provider_jobs
 from coaching.storage import Store
@@ -72,7 +73,9 @@ def test_manual_and_queued_fit_share_verified_completion(tmp_path, monkeypatch):
     scheduler.set_enabled("coros", True)
     scheduler.run_due(jobs)
     assert len(calls) == 3
-    assert store.get_state("coros:fit_quota")["attempts"] == 2
+    assert store.get_state("coros:fit_quota")["reservations"] == [
+        datetime(2026, 1, 7, tzinfo=UTC).timestamp()
+    ] * 2
     digest = hashlib.sha256(data).hexdigest()
     assert (tmp_path / "raw" / (digest + ".fit")).read_bytes() == data
     with store.connection() as db:
@@ -96,4 +99,17 @@ def test_manual_and_queued_fit_share_verified_completion(tmp_path, monkeypatch):
         provider_jobs(settings, restarted, clock=lambda: now)
     )
     assert len(calls) == 4 and calls[-1].tool_name == "querySportRecords"
-    assert restarted.get_state("coros:fit_quota")["attempts"] == 2
+    assert restarted.get_state("coros:fit_quota")["reservations"] == [
+        datetime(2026, 1, 7, tzinfo=UTC).timestamp()
+    ] * 2
+    with restarted.connection() as db:
+        assert [tuple(r) for r in db.execute(
+            'SELECT state,attempts FROM coros_fit_jobs ORDER BY source_id'
+        )] == [('completed', 0), ('completed', 1)]
+    original = tmp_path / 'raw' / (digest + '.fit')
+    original.write_bytes(b'x' * len(data))
+    with pytest.raises(CorosCommandError):
+        fetch_selected_fit(manual)
+    assert len(calls) == 5 and original.read_bytes() == b'x' * len(data)
+    with restarted.connection() as db:
+        assert db.execute('SELECT count(*) FROM live_fit_acquisitions').fetchone()[0] == 2

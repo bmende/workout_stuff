@@ -10,7 +10,8 @@
 - `coaching strava streams ACTIVITY_ID --keys time,distance,heartrate,watts`
 - `coaching strava sync --start YYYY-MM-DD --end YYYY-MM-DD --limit 20 --pages 1`
 - `coaching coros activities --start YYYY-MM-DD --end YYYY-MM-DD --limit 20`
-- `coaching coros sync --start YYYY-MM-DD --end YYYY-MM-DD --limit 20` (same persisted history)
+- `coaching coros sync --start YYYY-MM-DD --end YYYY-MM-DD --limit 20` (history and due FITs)
+- `coaching coros drain` (due FITs only)
 - `coaching coros activity LABEL_ID --sport-type SPORT_TYPE`
 - `coaching coros laps LABEL_ID --sport-type SPORT_TYPE`
 
@@ -136,15 +137,42 @@ independent device attestation. No application source links or merges were creat
 This completes the bounded aggregate comparison, not every acceptance criterion
 of the broader implementation plan. No additional live calls are needed for closeout.
 
-## Scheduled FIT acquisition checkpoint
+## COROS schema 8 backlog
 
-The disabled-by-default COROS job now includes a direct FIT queue with per-item
-retry state. Offline validation: 125 tests passed, two skipped; Ruff, whitespace
-and repository privacy checks passed. Tests exercise the real command/quota/import
-path using synthetic MCP responses, restart deduplication, exact-byte preservation,
-and two activity identities sharing one content-addressed original. Quota rejection
-is distinguished from activity failure and restores the scheduled reservation even
-when scheduler and quota clocks differ. No live scheduler invocation was performed.
+Both raw history spellings commit validated summaries, eligible run/cycling FIT
+jobs, and private envelope provenance with coverage in one database transaction.
+Coverage is `possibly_truncated` at the requested cap and `unknown` below it,
+including an empty list. There is no verified history cursor or exhaustion signal.
+A failed database commit can leave a private, unreferenced response envelope.
+Summary projection still maps only verified identity and sport.
+
+Manual sync and the disabled-by-default scheduler use the same service. Discovery
+gets at most one call and cannot spend the FIT attempt budget. Empty and transiently
+failed history do not suppress draining. Authorization and provider cooldown stop
+requests. Scheduler status and `sync run-due` retain the sanitized COROS report
+and back off on provider failure, honoring a longer reported cooldown. Manual
+`coros sync` and `coros drain` still print the report on provider failure and exit
+with status 1; a normal budget stop or no due work is not a provider failure.
+The queue survives restart and falling outside the history window. Order is due
+time, first discovery, then local source ID. Each job allows up to
+five queued tries with durable exponential backoff. Migration retains safely
+matched legacy retry attempts, not legacy completion. Completion records the
+existing verified FIT writer outcome; manual fetch still rechecks current bytes.
+Completed jobs are not continuously re-audited or automatically refreshed.
+Explicit single-activity fetch remains available; managed URL fallback is not.
+
+Managed invocations default to five FIT attempts, accept up to ten manually, and
+inspect at most twice that many candidates. The 180-second monotonic admission
+window and 30-second MCP operation timeout are not hard whole-process deadlines.
+Saved history/detail/laps envelopes are capped at 2 MB and FIT envelopes at 68 MB;
+FIT validation uses the existing 50 MB file bound. These limits apply after MCP
+response materialization, not to total SDK HTTP bytes or request count. The
+shared local cap reserves at most 50 FIT tool invocations per rolling 24 hours,
+including failures/interruptions. A denial leaves the oldest job unchanged.
+The legacy fixed counter can conservatively restrict admission for up to two days
+from its saved window start; a backward wall clock fails closed. This is not a
+claim about the provider's own quota. No unverified FIT absence or detail schema
+is inferred.
 
 ## Remaining work and known limitations
 
@@ -161,11 +189,9 @@ when scheduler and quota clocks differ. No live scheduler invocation was perform
   were created.
 - `sync run-due` constructs bounded acquisition jobs for authorized providers.
   It performs no network requests unless the provider is explicitly enabled and due.
-  Each job covers at most seven days and 20 summaries; failures are independent.
-  COROS also has a direct-delivery FIT queue for known run/cycling types, limited
-  to two attempts per run, five scheduled attempts per activity, durable backoff,
-  and the shared 50-attempt/24h quota. Downloaded pairs are skipped. No scheduler
-  was enabled or installed; scheduled acquisition is tested with synthetic providers.
+  Each scheduled history request covers at most seven days and 20 summaries;
+  due COROS FIT work can be older. No scheduler was enabled or installed;
+  scheduled acquisition is tested with synthetic providers.
 - The scheduler core persists exponential retry/checkpoint state and serializes
   callbacks; injected-job tests do not prove actual provider acquisition.
 - Strava quota headers stop further calls on exhaustion. The client now honors

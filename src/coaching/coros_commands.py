@@ -20,7 +20,11 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
-from .coros_connection import APPROVED_OPERATION_TOOLS, McpOperation
+from .coros_connection import APPROVED_OPERATION_TOOLS, CorosCooldown, McpOperation
+from .coros_history import persist_history
+from .coros_quota import CorosCommandError as CorosCommandError
+from .coros_quota import CorosFitQuotaExceeded as CorosFitQuotaExceeded
+from .coros_quota import reserve_fit
 from .legacy_fit import _DIR_FLAGS, _open_data_directory, _private_directory, _Unresolved
 from .locks import exclusive_lock
 from .storage import Store
@@ -31,17 +35,11 @@ _LAPS = "queryActivityLapData"
 _FIT_TOOLS = frozenset({"downloadActivityFitFiles", "queryActivityFitFileDownloadUrls"})
 _MAX_HISTORY_DAYS = 31
 _MAX_HISTORY_LIMIT = 20
-_MAX_FIT_ATTEMPTS = 50
-_FIT_QUOTA_SECONDS = 24 * 60 * 60
 _LOCK = threading.RLock()
 
 
-class CorosCommandError(RuntimeError):
-    """A non-sensitive command error suitable for a CLI caller."""
-
-
-class CorosFitQuotaExceeded(CorosCommandError):
-    """The shared FIT quota rejected work before a provider request."""
+class CorosToolError(CorosCommandError):
+    """An opaque provider tool failure, not evidence of absence."""
 
 
 def _schema_path(data_dir: Path) -> Path:
@@ -134,6 +132,12 @@ def _history_arguments(
 def _activity_pair(label_id: str, sport_type: int) -> dict[str, Any]:
     if not isinstance(label_id, str) or not label_id or type(sport_type) is not int:
         raise CorosCommandError("COROS activity requires a labelId and integer sportType")
+    try:
+        label_id.encode('utf-8', errors='strict')
+    except UnicodeEncodeError:
+        raise CorosCommandError('COROS activity identity is not valid UTF-8') from None
+    if not -(1 << 63) <= sport_type < (1 << 63):
+        raise CorosCommandError('COROS activity sportType is outside the supported integer range')
     return {"labelId": label_id, "sportType": sport_type}
 
 
@@ -148,16 +152,23 @@ def _private_response(
         "response": response,
     }
     # Preserve normal UTF-8 and escape lone surrogates in provider JSON strings.
-    encoded = json.dumps(
-        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
-    ).encode("utf-8", errors="backslashreplace")
+    try:
+        encoded = json.dumps(
+            payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8", errors="backslashreplace")
+    except (TypeError, ValueError, RecursionError):
+        raise CorosCommandError('COROS response is not a supported JSON envelope') from None
+    if len(encoded) > (68_000_000 if tool in _FIT_TOOLS else 2_000_000):
+        raise CorosCommandError('COROS response exceeds the private envelope byte limit')
     digest = hashlib.sha256(encoded).hexdigest()
     filename = f"{int(time.time())}-{tool}-{digest[:16]}.json"
     temporary = f".{filename}.{secrets.token_hex(12)}.tmp"
     try:
         with ExitStack() as stack:
             directory = _open_data_directory(data_dir, stack)
+            parents = []
             for component in ("raw", "coros-mcp"):
+                parents.append(directory)
                 try:
                     os.mkdir(component, mode=0o700, dir_fd=directory)
                 except FileExistsError:
@@ -175,6 +186,8 @@ def _private_response(
                     os.fsync(handle.fileno())
                 os.replace(temporary, filename, src_dir_fd=directory, dst_dir_fd=directory)
                 os.fsync(directory)
+                for parent in reversed(parents):
+                    os.fsync(parent)
             finally:
                 try:
                     os.unlink(temporary, dir_fd=directory)
@@ -190,7 +203,7 @@ def _extract_response(value: Any) -> Any:
     if not isinstance(value, dict):
         return value
     if value.get("isError"):
-        raise CorosCommandError("COROS tool returned an error; private response review required")
+        raise CorosToolError("COROS tool returned an error; private response review required")
     if value.get("structuredContent") is not None:
         return value["structuredContent"]
     if "json" in value:
@@ -213,8 +226,36 @@ def _extract_response(value: Any) -> Any:
     return value
 
 
+def _history_value(response: Any) -> Any:
+    if not isinstance(response, dict):
+        return response
+    if response.get('isError'):
+        raise CorosToolError('COROS history tool returned an error; private review required')
+    if response.get('structuredContent') is not None:
+        return response['structuredContent']
+    if 'json' in response:
+        return response['json']
+    if 'activities' in response:
+        return response
+    content = response.get('content')
+    if isinstance(content, list) and content and all(
+        isinstance(item, dict) and item.get('type') == 'text'
+        and isinstance(item.get('text'), str) for item in content
+    ):
+        try:
+            values = [json.loads(item['text']) for item in content]
+        except (ValueError, RecursionError):
+            pass
+        else:
+            value = values[0] if len(values) == 1 else values
+            records = value.get('activities') if isinstance(value, dict) else value
+            if records != []:
+                return value
+    raise CorosCommandError('unrecognized COROS history envelope; schema review required')
+
+
 def _records(response: Any) -> list[dict[str, Any]]:
-    value = _extract_response(response)
+    value = _history_value(response)
     if isinstance(value, str):
         # COROS history currently returns JSON-encoded display text. Only parse
         # explicit same-line identity pairs; do not infer IDs from titles or times.
@@ -223,7 +264,7 @@ def _records(response: Any) -> list[dict[str, Any]]:
             if "LabelId" not in line and "SportType" not in line:
                 continue
             match = re.fullmatch(
-                r"\s*LabelId\s*:\s*([A-Za-z0-9_-]+)\s*\|\s*SportType\s*:\s*(\d+)\s*",
+                r"\s*LabelId\s*:\s*([A-Za-z0-9_-]+)\s*\|\s*SportType\s*:\s*([0-9]{1,19})\s*",
                 line,
             )
             if not match:
@@ -254,9 +295,11 @@ class CorosCommands:
         invoke: Callable[[McpOperation], Any],
         *,
         writer_locked: bool = False,
+        clock=None,
     ):
         self.data_dir, self.store, self.invoke = data_dir, store, invoke
         self.writer_locked = writer_locked
+        self.clock = clock if clock is not None else lambda: time.time()
 
     def _writer_lock(self):
         from contextlib import nullcontext
@@ -266,43 +309,55 @@ class CorosCommands:
         )
 
     def _call(
-        self, tool: str, arguments: dict[str, Any]
+        self, tool: str, arguments: dict[str, Any], *, before_invoke=None, schema=None
     ) -> tuple[Any, dict[str, Any], dict[str, Any]]:
         """Invoke one tool and retain a pointer to its exact private response envelope."""
-        schemas, _ = _load_schemas(self.data_dir)
-        schema = schemas.get(tool)
+        if schema is None:
+            schemas, _ = _load_schemas(self.data_dir)
+            schema = schemas.get(tool)
         if schema is None:
             raise CorosCommandError("approved COROS tool is absent from saved schemas")
         _validate_arguments(schema, arguments)
-        response = self.invoke(McpOperation(tool, arguments))
+        operation = McpOperation(tool, arguments)
+        cooldown = self.store.get_state('coros:cooldown_until')
+        if cooldown is not None and self.clock() < cooldown:
+            raise CorosCooldown(retry_at=cooldown)
+        if before_invoke is not None:
+            before_invoke()
+        try:
+            response = self.invoke(operation)
+        except CorosCooldown as exc:
+            until = exc.retry_at if exc.retry_at is not None else self.clock() + exc.seconds
+            self.store.set_state('coros:cooldown_until', until)
+            raise CorosCooldown(retry_at=until) from None
         provenance = _private_response(self.data_dir, tool, schema, arguments, response)
         if tool in _FIT_TOOLS:
             if isinstance(response, dict) and response.get("isError"):
-                raise CorosCommandError(
+                raise CorosToolError(
                     "COROS tool returned an error; private response review required"
                 )
             # FIT acquisition validates the saved envelope without decoding opaque text blocks.
             return None, schema, provenance
+        if tool == _HISTORY:
+            return response, schema, provenance
         return _extract_response(response), schema, provenance
 
     def history(
         self, start: date, end: date, *, limit: int = 20, sport_type_codes: list[int] | None = None
     ) -> list[dict[str, Any]]:
+        return self.discover(start, end, limit=limit, sport_type_codes=sport_type_codes)[0]
+
+    def discover(self, start, end, *, limit=20, sport_type_codes=None):
         arguments = _history_arguments(start, end, limit, sport_type_codes)
         with _LOCK, self._writer_lock():
-            response, schema, raw_provenance = self._call(_HISTORY, arguments)
+            response, _, provenance = self._call(_HISTORY, arguments)
             activities = _records(response)
-            provenance = raw_provenance
-            for activity in activities:
-                self.store.upsert_source(
-                    "coros", activity["labelId"], activity, sport=str(activity["sportType"])
-                )
-            self.store.set_state(
-                "coros:last_history", {"provenance": provenance, "count": len(activities)}
-            )
+            if len(activities) > _MAX_HISTORY_LIMIT:
+                raise CorosCommandError("COROS history exceeded the supported record bound")
+            coverage = persist_history(self.store, arguments, activities, provenance, self.clock())
             return [
                 {"labelId": item["labelId"], "sportType": item["sportType"]} for item in activities
-            ]
+            ], coverage
 
     def select(self, label_id: str, sport_type: int) -> None:
         pair = _activity_pair(label_id, sport_type)
@@ -339,42 +394,32 @@ class CorosCommands:
             return {"source": pair, "provenance": provenance}
 
     def fit(self, *, tool: str = "queryActivityFitFileDownloadUrls") -> dict[str, Any]:
-        if tool not in _FIT_TOOLS:
-            raise CorosCommandError("FIT operation is not approved")
         with _LOCK, self._writer_lock():
             pair = self._selected()
-            status_key = f"coros:fit_request:{pair['labelId']}:{pair['sportType']}"
             from .live_fit import verified_completion
 
+            if tool not in _FIT_TOOLS:
+                raise CorosCommandError("FIT operation is not approved")
             if verified_completion(self, pair):
                 return {"source": pair, "status": "already_downloaded"}
-            quota = self.store.get_state("coros:fit_quota") or {
-                "started_at": int(time.time()),
-                "attempts": 0,
-            }
-            now = int(time.time())
-            if now - int(quota.get("started_at", now)) >= _FIT_QUOTA_SECONDS:
-                quota = {"started_at": now, "attempts": 0}
-            if int(quota.get("attempts", 0)) >= _MAX_FIT_ATTEMPTS:
-                raise CorosFitQuotaExceeded("COROS FIT attempt quota reached; retry after 24 hours")
-            quota["attempts"] = int(quota.get("attempts", 0)) + 1
-            self.store.set_state("coros:fit_quota", quota)
-            self.store.set_state(status_key, {"status": "requested", "attempt": quota["attempts"]})
-            # FIT tools have not advertised a stable common schema.  The activity
-            # identity is always sufficient to select exactly one activity; request
-            # the optional one-item bound only when the discovered schema accepts it.
-            schemas, _ = _load_schemas(self.data_dir)
-            schema = schemas.get(tool)
-            if schema is None:
-                raise CorosCommandError("approved COROS tool is absent from saved schemas")
-            arguments = dict(pair)
-            if "limit" in schema.get("properties", {}):
-                arguments["limit"] = 1
-            try:
-                response, schema, raw_provenance = self._call(tool, arguments)
-            except Exception:
-                self.store.set_state(status_key, {"status": "failed", "attempt": quota["attempts"]})
-                raise
-            provenance = raw_provenance
-            self.store.set_state(status_key, {"status": "available", "provenance": provenance})
-            return {"source": pair, "status": "available", "provenance": provenance}
+            return self._request_fit(tool, pair)
+
+    def _request_fit(self, tool, pair, *, on_admit=None):
+        """Request only; caller owns the lock and decides whether to commit FIT bytes."""
+        if tool not in _FIT_TOOLS:
+            raise CorosCommandError("FIT operation is not approved")
+        schemas, _ = _load_schemas(self.data_dir)
+        schema = schemas.get(tool)
+        if schema is None:
+            raise CorosCommandError("approved COROS tool is absent from saved schemas")
+        arguments = dict(pair)
+        properties = schema.get('properties')
+        if isinstance(properties, dict) and 'limit' in properties:
+            arguments["limit"] = 1
+        _, _, provenance = self._call(
+            tool, arguments, schema=schema,
+            before_invoke=lambda: reserve_fit(self.store, self.clock(), on_admit),
+        )
+        status = {"status": "available", "provenance": provenance}
+        self.store.set_state(f"coros:fit_request:{pair['labelId']}:{pair['sportType']}", status)
+        return {"source": pair, **status}

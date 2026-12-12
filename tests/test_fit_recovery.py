@@ -47,6 +47,24 @@ def interrupt(monkeypatch, commands, stage, **options):
             fetch_selected_fit(commands, **options)
 
 
+@pytest.mark.parametrize('schema_version', [5, 6, 7])
+def test_recovery_and_verified_shortcuts_before_schema8(tmp_path, monkeypatch, schema_version):
+    with monkeypatch.context() as patch:
+        patch.setattr('coaching.storage.SCHEMA_VERSION', schema_version)
+        commands, calls, _ = _delivery_fixture.__wrapped__(tmp_path)
+    interrupt(monkeypatch, commands, 'during_completion')
+    assert recover_fit_intents(commands.store).outcomes == (FitRecoveryOutcome(1, 'recovered'),)
+    assert commands.fit()['status'] == 'already_downloaded'
+    assert fetch_selected_fit(commands)['status'] == 'already_downloaded'
+    assert len(calls) == 1
+    with commands.store.connection() as db:
+        version = db.execute('SELECT max(version) FROM schema_migrations').fetchone()[0]
+        assert version == schema_version
+        assert db.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='coros_fit_jobs'"
+        ).fetchone() is None
+
+
 def fit_path(commands, data):
     return commands.data_dir / "raw" / (hashlib.sha256(data).hexdigest() + ".fit")
 

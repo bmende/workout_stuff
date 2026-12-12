@@ -1,215 +1,206 @@
-"""Controlled-clock FIT queue tests; no live providers or credentials."""
+"""Durable COROS acquisition against synthetic providers only."""
 
 import json
-from types import SimpleNamespace
+import sqlite3
+from datetime import date
 
 import pytest
 from test_coros_commands import TOOLS
 from test_coros_fit_delivery import embedded_fit
 from test_storage_safety import minimal_fit
 
-from coaching.coros_commands import CorosCommandError, CorosCommands
-from coaching.provider_jobs import acquire_coros_fits, provider_jobs
+from coaching.coros_commands import CorosCommands
+from coaching.coros_connection import CorosAuthError, CorosConnectionError, CorosCooldown
+from coaching.coros_queue import sync_coros
+from coaching.coros_quota import DAY, CorosFitQuotaExceeded, reserve_fit
 from coaching.storage import Store
-from coaching.sync import Scheduler
 
-
-def setup(tmp_path, monkeypatch, failures=()):
-    store = Store(tmp_path / "coaching.sqlite3")
-    store.migrate()
-    calls = []
-    (tmp_path / "raw").mkdir(mode=0o700)
-    (tmp_path / "raw/coros-mcp-tools.json").write_text(json.dumps({"tools": TOOLS}))
-    for pair in pairs("a", "b", "c"):
-        store.upsert_source("coros", pair["labelId"], pair, sport="100")
-
-    def invoke(operation):
-        assert operation.tool_name == "downloadActivityFitFiles"
-        label = operation.arguments["labelId"]
-        calls.append(label)
-        if label in failures:
-            raise CorosCommandError("unavailable")
-        return embedded_fit(minimal_fit())
-
-    return CorosCommands(tmp_path, store, invoke, writer_locked=True), calls
+DAY1 = date(2025, 1, 1)
+DAY2 = date(2025, 2, 1)
 
 
 def pairs(*labels):
-    return [{"labelId": label, "sportType": 100} for label in labels]
+    return [dict(labelId=label, sportType=100) for label in labels]
 
 
-def test_queue_bound_restart_and_independent_retry(tmp_path, monkeypatch):
-    commands, calls = setup(tmp_path, monkeypatch, failures={"a"})
-    activities = pairs("c", "a", "b", "b") + [{"labelId": "other", "sportType": 999}]
-    first = acquire_coros_fits(commands, activities, now=1000)
-    assert calls == ["a", "b"]
-    assert first["attempted"] == 2 and first["failed"] == first["downloaded"] == 1
-    commands.store = Store(tmp_path / "coaching.sqlite3")
-    second = acquire_coros_fits(commands, activities, now=1100)
-    assert calls == ["a", "b", "c"]
-    assert second["skipped"] == 2
-    acquire_coros_fits(commands, activities, now=1300)
-    assert calls == ["a", "b", "c", "a"]
-    for now in (2000, 4000, 8000, 16000):
-        acquire_coros_fits(commands, activities, now=now)
-    assert calls.count("a") == 5
-    assert commands.store.get_state("coros:scheduled_fit:a:100")["status"] == "exhausted"
-
-
-def test_malformed_delivery_does_not_abort_later_scheduled_item(tmp_path, monkeypatch):
-    commands, calls = setup(tmp_path, monkeypatch)
-    invoke = commands.invoke
-
-    def malformed_first(operation):
-        response = invoke(operation)
-        if operation.arguments["labelId"] == "a":
-            response["content"][0]["resource"]["mimeType"] = {"invalid": True}
-        return response
-
-    from coaching.locks import exclusive_lock
-
-    commands.invoke = malformed_first
-    with exclusive_lock(tmp_path / ".writer.lock"):
-        outcome = acquire_coros_fits(commands, pairs("a", "b"), now=1000)
-    assert calls == ["a", "b"]
-    assert outcome["attempted"] == 2 and outcome["failed"] == outcome["downloaded"] == 1
-    assert commands.store.get_state("coros:scheduled_fit:a:100")["status"] == "retry"
-    with commands.store.connection() as db:
-        assert [row[0] for row in db.execute("SELECT label_id FROM live_fit_acquisitions")] == ["b"]
-        assert db.execute("SELECT count(*) FROM live_fit_source_file_relations").fetchone()[0] == 1
-
-
-@pytest.mark.parametrize("opaque_text", ["9" * 5000, "\ud800"], ids=["long-number", "surrogate"])
-def test_sdk_opaque_fit_text_does_not_abort_queue(tmp_path, monkeypatch, capsys, opaque_text):
-    from mcp.types import CallToolResult
-
-    from coaching.locks import exclusive_lock
-
-    commands, calls = setup(tmp_path, monkeypatch)
-    invoke = commands.invoke
-
-    def sdk_response(operation):
-        response = invoke(operation)
-        if operation.arguments["labelId"] == "a":
-            response["content"].append({"type": "text", "text": opaque_text})
-        response["content"][0]["resource"]["uri"] = "https://files.example.test/synthetic.fit"
-        return CallToolResult.model_validate(response).model_dump(by_alias=True, mode="json")
-
-    commands.invoke = sdk_response
-    with exclusive_lock(tmp_path / ".writer.lock"):
-        outcome = acquire_coros_fits(commands, pairs("a", "b"), now=1000)
-    assert calls == ["a", "b"]
-    assert outcome == dict(attempted=2, downloaded=2, failed=0, skipped=0, quota_blocked=False)
-    with commands.store.connection() as db:
-        rows = db.execute(
-            """SELECT a.label_id, a.response_path FROM live_fit_acquisitions a
-               JOIN live_fit_source_file_relations r ON r.acquisition_id=a.id ORDER BY a.label_id"""
-        ).fetchall()
-    assert [row[0] for row in rows] == ["a", "b"]
-    path = tmp_path / rows[0][1]
-    assert path.stat().st_mode & 0o077 == 0
-    envelope = json.loads(path.read_bytes())
-    assert envelope["response"]["content"][1]["text"] == opaque_text
-    captured = capsys.readouterr()
-    assert captured.out == captured.err == ""
-
-
-def test_quota_deferred_without_consuming_item_attempt(tmp_path, monkeypatch):
-    import json
-    from datetime import date
-
-    from test_coros_commands import TOOLS, Invoker
-
-    from coaching.coros_commands import CorosCommands
-    from coaching.locks import exclusive_lock
-
-    (tmp_path / "raw").mkdir(mode=0o700)
-    (tmp_path / "raw/coros-mcp-tools.json").write_text(json.dumps({"tools": TOOLS}))
-    store = Store(tmp_path / "coaching.sqlite3")
+@pytest.fixture
+def queue(tmp_path):
+    (tmp_path / 'raw').mkdir(mode=0o700)
+    (tmp_path / 'raw/coros-mcp-tools.json').write_text(json.dumps({'tools': TOOLS}))
+    store = Store(tmp_path / 'coaching.sqlite3')
     store.migrate()
-    invoke = Invoker()
+    provider = dict(history=[], fit=lambda: embedded_fit(minimal_fit()), now=1000, calls=[])
 
-    def run_invoker(operation):
-        response = invoke(operation)
-        if operation.tool_name == "querySportRecords":
-            response["structuredContent"]["activities"][0]["sportType"] = 100
-        return response
+    def invoke(operation):
+        args = operation.arguments
+        provider['calls'].append(args.get('labelId', 'history'))
+        if operation.tool_name == 'querySportRecords':
+            if isinstance(provider['history'], Exception):
+                raise provider['history']
+            return {'structuredContent': {'activities': provider['history']}}
+        return provider['fit']()
 
-    commands = CorosCommands(tmp_path, store, run_invoker, writer_locked=True)
-    monkeypatch.setattr("coaching.coros_commands.time.time", lambda: 1100)
-    with exclusive_lock(tmp_path / ".writer.lock"):
-        activities = commands.history(date(2025, 1, 1), date(2025, 1, 2))
-        store.set_state("coros:fit_quota", {"started_at": 1000, "attempts": 50})
-        # Scheduler thinks the quota expired; command wall clock says it is active.
-        for _ in range(6):
-            outcome = acquire_coros_fits(commands, activities, now=100000)
-            assert outcome["quota_blocked"] and outcome["attempted"] == 0
-        assert len(invoke.calls) == 1  # History only, never a FIT call.
-        assert store.get_state("coros:scheduled_fit:known:100") == {}
+    return CorosCommands(tmp_path, store, invoke, clock=lambda: provider['now']), provider
 
 
-def test_interrupted_reservation_defers_retry(tmp_path, monkeypatch):
-    commands, calls = setup(tmp_path, monkeypatch)
-
-    def crash(*args, **kwargs):
-        raise OSError("storage interrupted")
-
-    monkeypatch.setattr("coaching.provider_jobs.fetch_selected_fit", crash)
-    with pytest.raises(OSError):
-        acquire_coros_fits(commands, pairs("a"), now=1000)
-    assert commands.store.get_state("coros:scheduled_fit:a:100")["retry_after"] == 1300
-    assert acquire_coros_fits(commands, pairs("a"), now=1100)["attempted"] == 0
+def rows(commands):
+    with commands.store.connection() as db:
+        return [tuple(r) for r in db.execute(
+            'SELECT label_id,state,attempts,due_at FROM coros_fit_jobs ORDER BY source_id'
+        )]
 
 
-def test_enabled_callback_runs_under_lock_and_persists_checkpoint(tmp_path, monkeypatch):
-    from datetime import UTC, datetime, timedelta
+@pytest.mark.parametrize(
+    'history', [[], CorosConnectionError('private'), pairs(*map(str, range(20)))],
+)
+def test_aged_jobs_after_restart_and_default_five(queue, history):
+    commands, provider = queue
+    labels = ('z', 'y', 'x', 'w', 'v', 'u')
+    provider['history'] = pairs(*labels)
+    assert commands.history(DAY1, DAY1) == pairs(*labels)
+    commands.store = Store(commands.store.path)
+    provider.update(now=1000 + 31 * DAY, history=history)
+    result = sync_coros(commands, start=DAY2, end=DAY2)
+    expected = 'possibly_truncated' if history else 'unknown'
+    if isinstance(history, Exception):
+        expected = 'error'
+    assert result['coverage']['state'] == expected
+    assert provider['calls'] == ['history', 'history', *labels[:5]]
+    assert result['fit_acquisition']['downloaded'] == 5
+    assert 'private' not in json.dumps(result)
+    sync_coros(commands, start=DAY2, end=DAY2)
+    assert provider['calls'][8] == labels[-1]
 
-    from coaching.locks import ProcessLocked, exclusive_lock
 
-    commands, calls = setup(tmp_path, monkeypatch)
-    (tmp_path / "tokens").mkdir()
-    (tmp_path / "tokens/coros-mcp.json").touch()
-    now = datetime(2026, 1, 7, tzinfo=UTC)
-    history_calls = []
+def test_history_atomic_rollback_then_unsupported_and_conflict(queue):
+    commands, provider = queue
+    provider['history'] = pairs('a', 'b')
+    with commands.store.connection() as db:
+        db.execute("""CREATE TRIGGER synthetic_failure BEFORE INSERT ON coros_fit_jobs
+                    WHEN NEW.label_id='b' BEGIN SELECT RAISE(ABORT,'synthetic'); END""")
+    with pytest.raises(sqlite3.IntegrityError):
+        commands.history(DAY1, DAY1)
+    with commands.store.connection() as db:
+        for table in ('source_records', 'coros_history_observations', 'coros_fit_jobs'):
+            assert db.execute(f'SELECT count(*) FROM {table}').fetchone()[0] == 0
+        db.execute('DROP TRIGGER synthetic_failure')
+    commands.history(DAY1, DAY1)
+    provider['history'] = [dict(labelId='a', sportType=200), dict(labelId='other', sportType=999)]
+    _, coverage = commands.discover(DAY1, DAY1)
+    assert coverage['conflicts'] == coverage['unsupported'] == 1
+    assert [(r[0], r[1]) for r in rows(commands)] == [('a', 'blocked'), ('b', 'pending')]
 
-    def history(start, end, *, limit):
-        assert start == (now - timedelta(days=6)).date()
-        assert end == now.date() and limit == 20
-        with pytest.raises(ProcessLocked):
-            with exclusive_lock(tmp_path / ".writer.lock"):
-                pass
-        history_calls.append(True)
-        return pairs("b", "a")
 
-    commands.history = history
-    monkeypatch.setattr("coaching.provider_jobs.CorosCommands", lambda *a, **kw: commands)
-    settings = SimpleNamespace(data_dir=tmp_path, strava_client_id=None, strava_client_secret=None)
-    scheduler = Scheduler(commands.store, tmp_path / ".writer.lock", clock=lambda: now)
-    scheduler.set_enabled("coros", True)
-    jobs = provider_jobs(settings, commands.store, clock=lambda: now)
-    scheduler.run_due(jobs)
-    assert calls == ["a", "b"] and history_calls == [True]
-    assert scheduler.run_due(jobs) == {"coros": "not_due"}
-    # Restart at the next due time: summaries may refresh, stored FITs do not.
-    now += timedelta(hours=2)
-    restarted = Scheduler(
-        Store(tmp_path / "coaching.sqlite3"), tmp_path / ".writer.lock", clock=lambda: now
+def test_interruption_retry_then_exhaustion(queue):
+    commands, provider = queue
+    provider['history'] = pairs('a')
+    commands.history(DAY1, DAY1)
+
+    def crash():
+        raise KeyboardInterrupt
+
+    provider['fit'] = crash
+    with pytest.raises(KeyboardInterrupt):
+        sync_coros(commands)
+    assert rows(commands) == [('a', 'requested', 1, 1300)]
+    assert sync_coros(commands)['fit_acquisition']['attempted'] == 0
+
+    def fail():
+        raise CorosConnectionError('private provider failure')
+
+    provider['fit'] = fail
+    for _ in range(4):
+        provider['now'] = rows(commands)[0][-1]
+        assert sync_coros(commands)['fit_acquisition']['attempted'] == 1
+    assert rows(commands)[0][:3] == ('a', 'exhausted', 5)
+
+
+def test_quota_exact_rolling_boundary_backward_and_legacy(queue):
+    commands, provider = queue
+    provider['history'] = pairs('a', 'b')
+    commands.history(DAY1, DAY1)
+    store = commands.store
+    reserve_fit(store, 1000)
+    for _ in range(49):
+        reserve_fit(store, 2000)
+    before = rows(commands)
+    provider['now'] = 1000 + DAY - 1
+    result = sync_coros(commands)
+    assert result['stop'] == 'fit_quota' and result['cooldown_until'] == 1000 + DAY
+    assert rows(commands) == before
+    provider['now'] += 1
+    assert sync_coros(commands)['fit_acquisition']['downloaded'] == 1
+    assert rows(commands)[1] == before[1]
+    with pytest.raises(CorosFitQuotaExceeded):
+        reserve_fit(store, 1000)
+    store.set_state('coros:fit_quota', {'started_at': 1000, 'attempts': 50})
+    with pytest.raises(CorosFitQuotaExceeded) as err:
+        reserve_fit(store, 1000 + DAY + 1)
+    assert err.value.retry_at == 1000 + 2 * DAY
+
+
+@pytest.mark.parametrize('error,stop', [(CorosAuthError('private'), 'authorization'),
+                                       (CorosCooldown(seconds=120), 'provider_cooldown')])
+def test_discovery_provider_stop_does_not_drain(queue, error, stop):
+    commands, provider = queue
+    provider['history'] = pairs('a')
+    commands.history(DAY1, DAY1)
+    provider['history'] = error
+    report = sync_coros(commands, start=DAY2, end=DAY2)
+    assert report['stop'] == stop and provider['calls'] == ['history', 'history']
+    assert rows(commands)[0][:3] == ('a', 'pending', 0)
+    if stop == 'provider_cooldown':
+        assert sync_coros(commands)['stop'] == stop
+        assert provider['calls'] == ['history', 'history']
+
+
+def test_schema8_migrates_only_matching_legacy_attempts(tmp_path, monkeypatch):
+    store = Store(tmp_path / 'coaching.sqlite3')
+    with monkeypatch.context() as legacy:
+        legacy.setattr('coaching.storage.SCHEMA_VERSION', 7)
+        store.migrate()
+    for pair in pairs('a', 'b', 'c'):
+        store.upsert_source('coros', pair['labelId'], pair, sport='100')
+    store.upsert_source('coros', 'c', {'labelId': 'c', 'sportType': 200}, sport='200')
+    store.set_state(
+        'coros:scheduled_fit:a:100', dict(attempts=3, status='requested', retry_after=2000),
     )
-    restarted.run_due(jobs)
-    assert calls == ["a", "b"] and history_calls == [True, True]
+    store.set_state('coros:scheduled_fit:b:100', dict(attempts=5, status='downloaded'))
+    store.set_state('coros:scheduled_fit:c:100', dict(attempts=2, status='retry', retry_after=2000))
+    store.set_state('coros:scheduled_fit:d:100', dict(attempts=2, status='retry', retry_after=2000))
+    store.migrate()
+    store.migrate()
+    jobs = rows(CorosCommands(tmp_path, store, None))
+    assert jobs[0] == ('a', 'requested', 3, 2000)
+    assert jobs[1][:3] == ('b', 'retry', 5)
+    assert len(jobs) == 2
 
 
-def test_disabled_coros_job_never_calls_history(tmp_path, monkeypatch):
-    commands, calls = setup(tmp_path, monkeypatch)
-    tokens = tmp_path / "tokens"
-    tokens.mkdir()
-    (tokens / "coros-mcp.json").touch()
-    settings = SimpleNamespace(data_dir=tmp_path, strava_client_id=None, strava_client_secret=None)
-    monkeypatch.setattr(
-        "coaching.provider_jobs.invoke_coros_operation",
-        lambda *a, **kw: pytest.fail("provider called"),
-    )
-    jobs = provider_jobs(settings, commands.store)
-    scheduler = Scheduler(commands.store, tmp_path / ".writer.lock")
-    assert scheduler.run_due(jobs) == {}
-    assert calls == []
+def test_cli_raw_history_and_managed_redaction(queue, monkeypatch, capsys):
+    from coaching.cli import main
+
+    commands, provider = queue
+    monkeypatch.setattr('coaching.coros_commands.CorosCommands', lambda *a, **kw: commands)
+    provider['history'] = [{**pairs('synthetic-label')[0], 'title': 'synthetic-private-title'}]
+    prefix = ['--data-dir', str(commands.data_dir)]
+    dates = ['--start', str(DAY1), '--end', str(DAY1)]
+    for command in (['coros', 'activities'], ['coros-activities']):
+        assert main([*prefix, *command, *dates]) == 0
+        assert json.loads(capsys.readouterr().out) == pairs('synthetic-label')
+    assert provider['calls'] == ['history', 'history']
+    assert main([*prefix, 'coros', 'sync', *dates]) == 0
+    output = capsys.readouterr()
+    assert json.loads(output.out)['fit_acquisition']['downloaded'] == 1
+    assert 'synthetic-' not in output.out and 'raw/' not in output.out
+    assert output.err == ''
+    assert main([*prefix, 'coros', 'drain']) == 0
+    assert json.loads(capsys.readouterr().out)['coverage']['state'] == 'not_requested'
+    assert provider['calls'] == ['history', 'history', 'history', 'synthetic-label']
+
+
+def test_unsupported_delivery_is_blocked_not_unavailable(queue):
+    commands, provider = queue
+    provider.update(history=pairs('a'), fit=lambda: {'content': []})
+    report = sync_coros(commands, start=DAY1, end=DAY1)
+    assert report['backlog'] == {'blocked': 1}
+    assert rows(commands)[0][:3] == ('a', 'blocked', 1)

@@ -8,6 +8,7 @@ import secrets
 import sqlite3
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+from datetime import datetime
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
@@ -107,9 +108,10 @@ def _original_matches(row, name, size):
 
 
 def verified_completion(commands, pair):
-    """Return true only for a retained relation with currently intact source and bytes."""
+    """Verify current bytes and reconcile the job before releasing the file pins."""
     with fit_namespace(commands) as namespace, ExitStack() as files, namespace.connection() as db:
-        db.execute("BEGIN")
+        db.execute('PRAGMA synchronous=FULL')
+        db.execute('BEGIN IMMEDIATE')
         try:
             source_id = checked_source(db, pair)
         except _Unresolved:
@@ -137,6 +139,9 @@ def verified_completion(commands, pair):
                 except _Unresolved:
                     continue
                 files.enter_context(attempt.pop_all())
+                _mark_job_complete(db, source_id, pair, commands.clock())
+                _checkpoint('during_verified_reconciliation')
+                _unchanged(*verified)
                 return True
     return False
 
@@ -165,7 +170,7 @@ def _promote(raw, name, data):
     raw.check()
 
 
-def _complete(namespace, pair, intent, fit_pin, response_pin):
+def _complete(namespace, pair, intent, fit_pin, response_pin, *, job_clock=None):
     source_id, digest, size = (intent[k] for k in ("source_record_id", "sha256", "bytes"))
     name = f"{digest}.fit"
     parser, tool = intent["parser_version"], intent["tool"]
@@ -242,6 +247,8 @@ def _complete(namespace, pair, intent, fit_pin, response_pin):
             "INSERT INTO live_fit_intent_completions VALUES (?, ?, ?)",
             (intent["id"], *key),
         )
+        job_time = job_clock() if job_clock is not None else datetime.fromisoformat(now).timestamp()
+        _mark_job_complete(db, source_id, pair, job_time)
         _checkpoint("during_completion")
         fit_pin.check()
         response_pin.check()
@@ -370,7 +377,18 @@ def _verified_fit(raw, intent, files):
     return data, pin
 
 
-def commit_live_fit(namespace, pair, source, *, tool, provenance, retrieve):
+def _mark_job_complete(db, source_id, pair, now):
+    # Intent recovery remains usable on databases with schema 5–7.
+    if db.execute('SELECT 1 FROM schema_migrations WHERE version=8').fetchone() is None:
+        return
+    db.execute(
+        """UPDATE coros_fit_jobs SET state='completed', updated_at=?, reason=NULL
+           WHERE source_id=? AND label_id=? AND sport_type=?""",
+        (now, source_id, pair['labelId'], pair['sportType']),
+    )
+
+
+def commit_live_fit(namespace, pair, source, *, tool, provenance, retrieve, job_clock=None):
     """Prove delivery, commit intent on an owned connection, then promote and complete."""
     from .coros_fit import _embedded, _response
 
@@ -444,7 +462,7 @@ def commit_live_fit(namespace, pair, source, *, tool, provenance, retrieve):
         _checkpoint("after_promotion")
         del data, value
         _, fit_pin = _verified_fit(raw, intent, files)
-        _complete(namespace, pair, intent, fit_pin, response_pin)
+        _complete(namespace, pair, intent, fit_pin, response_pin, job_clock=job_clock)
     return digest, size
 
 

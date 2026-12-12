@@ -144,6 +144,10 @@ def parser() -> argparse.ArgumentParser:
     coros_history.add_argument("--end", required=True, help="inclusive date YYYY-MM-DD")
     coros_history.add_argument("--limit", type=int, default=20)
     coros_history.add_argument("--sport", type=int, action="append")
+    coros_sync = sub.add_parser('coros-sync', parents=[coros_history], add_help=False)
+    coros_sync.add_argument('--max-attempts', type=int, default=5)
+    coros_drain = sub.add_parser('coros-drain', help='process due COROS FIT jobs without discovery')
+    coros_drain.add_argument('--max-attempts', type=int, default=5)
     coros_select = sub.add_parser("coros-select", help="select an exact known COROS activity pair")
     coros_select.add_argument("label_id")
     coros_select.add_argument("sport_type", type=int)
@@ -169,7 +173,9 @@ def parser() -> argparse.ArgumentParser:
     for provider, actions in {
         "strava": ("authorize", "activities", "activity", "streams", "sync", "drain",
                   "refresh", "reset", "reconcile"),
-        "coros": ("authorize", "activities", "activity", "laps", "fetch-fit", "tools", "sync"),
+        "coros": (
+            "authorize", "activities", "activity", "laps", "fetch-fit", "tools", "sync", "drain",
+        ),
     }.items():
         group = sub.add_parser(
             provider, help=f"{provider.upper()} authorization and activity commands"
@@ -177,7 +183,6 @@ def parser() -> argparse.ArgumentParser:
         children = group.add_subparsers(dest="provider_action", required=True)
         for action in actions:
             old_action = "detail" if provider == "coros" and action == "activity" else action
-            old_action = "activities" if provider == "coros" and action == "sync" else old_action
             old_name = f"{provider}-{old_action}"
             child = children.add_parser(action, parents=[legacy[old_name]], add_help=False)
             child.set_defaults(command=old_name)
@@ -676,20 +681,32 @@ def main(argv: list[str] | None = None) -> int:
         "coros-detail",
         "coros-laps",
         "coros-fetch-fit",
+        "coros-sync",
+        "coros-drain",
     }:
         from datetime import date
 
         from .coros_commands import CorosCommandError, CorosCommands
         from .coros_connection import CorosConnectionError, invoke_coros_operation
+        from .coros_queue import sync_coros
 
-        commands = CorosCommands(
-            settings.data_dir,
-            store,
-            lambda operation: invoke_coros_operation(settings.data_dir, operation),
-        )
+        managed = args.command in {'coros-sync', 'coros-drain'}
+
+        def invoke(operation):
+            if managed:
+                return invoke_coros_operation(settings.data_dir, operation, timeout_seconds=30)
+            return invoke_coros_operation(settings.data_dir, operation)
+
+        commands = CorosCommands(settings.data_dir, store, invoke)
         try:
             if getattr(args, "explicit_coros_pair", False):
                 output = _coros_pair_command(commands, args)
+            elif managed:
+                bounds = {} if args.command == 'coros-drain' else dict(
+                    start=date.fromisoformat(args.start), end=date.fromisoformat(args.end),
+                    limit=args.limit, sport_type_codes=args.sport,
+                )
+                output = sync_coros(commands, max_attempts=args.max_attempts, **bounds)
             elif args.command == "coros-activities":
                 output = commands.history(
                     date.fromisoformat(args.start),
@@ -711,10 +728,11 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 output = commands.laps()
         except (CorosCommandError, CorosConnectionError, ProcessLocked, ValueError) as exc:
-            print(f"COROS query failed: {exc}", file=sys.stderr)
+            message = 'COROS acquisition failed' if managed else f'COROS query failed: {exc}'
+            print(message, file=sys.stderr)
             return 1
         print(json.dumps(output, sort_keys=True))
-        return 0
+        return int(managed and output['provider_failure'])
     if args.command in {"coros-authorize", "coros-tools"}:
         from .coros_connection import CorosConnectionError, discover_coros
         from .oauth import OAuthError

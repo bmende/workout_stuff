@@ -11,10 +11,12 @@ from .locks import ProcessLocked, exclusive_lock
 from .strava import StravaRateLimitError
 
 
-def _strava_report(provider, checkpoint):
+def _provider_report(provider, checkpoint):
+    # Acquisition services construct safe reports; legacy checkpoints are not reports.
+    required = {"strava": {"coverage", "queue"}, "coros": {"coverage", "fit_acquisition"}}
     if (
-        provider == "strava" and isinstance(checkpoint, dict)
-        and checkpoint.get("provider") == "strava" and {"coverage", "queue"} <= checkpoint.keys()
+        provider in required and isinstance(checkpoint, dict)
+        and checkpoint.get("provider") == provider and required[provider] <= checkpoint.keys()
     ):
         return checkpoint
     return None
@@ -67,7 +69,7 @@ class Scheduler:
         for row in rows:
             item = dict(row)
             checkpoint = json.loads(item.pop("checkpoint_json"))
-            report = _strava_report(row["provider"], checkpoint)
+            report = _provider_report(row["provider"], checkpoint)
             if report is not None:
                 item["report"] = report
             status[row["provider"]] = {**item, "enabled": bool(item["enabled"])}
@@ -114,7 +116,7 @@ class Scheduler:
                             if checkpoint is not None
                             else None
                         )
-                        report = _strava_report(provider, checkpoint)
+                        report = _provider_report(provider, checkpoint)
                         if report is not None and report.get("provider_failure"):
                             raise _ReportedFailure
                         with self.store.connection() as db:

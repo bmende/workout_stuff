@@ -20,7 +20,7 @@ from coaching.coros_commands import CorosCommandError
         (["coros", "authorize"], ["coros-authorize"]),
         (["coros", "tools"], ["coros-tools"]),
         (["coros", "activities"], ["coros-activities"]),
-        (["coros", "sync"], ["coros-activities"]),
+        (["coros", "sync"], ["coros-sync"]),
         (["sync", "enable", "strava"], ["sync-enable", "strava"]),
         (["sync", "disable", "coros"], ["sync-disable", "coros"]),
         (["sync", "run-due"], ["sync-run-due"]),

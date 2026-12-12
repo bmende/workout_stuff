@@ -22,6 +22,78 @@ from coaching.coros_connection import (
 from coaching.oauth import TokenStore
 
 
+@pytest.mark.parametrize('tool', ['querySportRecords', 'downloadActivityFitFiles'])
+@pytest.mark.parametrize('failure', ['missing', 'mismatch', 401, 403, 429])
+def test_installed_mcp_operation_preserves_classification(tmp_path, metadata, tool, failure):
+    from coaching.coros_connection import (
+        CorosAuthError,
+        CorosCooldown,
+        CorosSchemaError,
+        McpOperation,
+    )
+
+    protocol = McpSdkProtocol(timeout_seconds=2)
+    store = PrivateConnectionStore(tmp_path, metadata, protocol)
+    store._save({'token': {'access_token': 'synthetic-access', 'token_type': 'Bearer'}})
+    methods = []
+
+    def respond(request):
+        assert str(request.url) == DEFAULT_ENDPOINT
+        message = json.loads(request.content)
+        method = message['method']
+        methods.append(method)
+        if method == 'initialize':
+            result = dict(protocolVersion=message['params']['protocolVersion'],
+                          capabilities={}, serverInfo=dict(name='synthetic', version='1'))
+        elif method == 'notifications/initialized':
+            return httpx.Response(202)
+        elif method == 'tools/list':
+            schema = {'type': 'object'}
+            if failure == 'mismatch':
+                schema['required'] = ['syntheticRequiredField']
+            result = {'tools': [] if failure == 'missing' else [
+                {'name': tool, 'inputSchema': schema},
+            ]}
+        else:
+            assert method == 'tools/call' and isinstance(failure, int)
+            return httpx.Response(failure, headers={'Retry-After': '1200'})
+        return httpx.Response(200, json={'jsonrpc': '2.0', 'id': message['id'], 'result': result})
+
+    async def run():
+        client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+        await protocol.run(DEFAULT_ENDPOINT, metadata, store, interactive=False, print_url=False,
+                           http_client=client, operation=McpOperation(tool, {}))
+
+    expected = {401: CorosAuthError, 403: CorosAuthError, 429: CorosCooldown}.get(
+        failure, CorosSchemaError,
+    )
+    with pytest.raises(expected) as err:
+        asyncio.run(asyncio.wait_for(run(), 3))
+    assert 'initialize' in methods and 'tools/list' in methods
+    assert ('tools/call' in methods) == isinstance(failure, int)
+    assert 'synthetic' not in str(err.value)
+    if failure == 429:
+        assert err.value.seconds == 1200
+
+
+def test_mcp_metadata_discovery_preserves_rate_limit():
+    from coaching.coros_connection import CorosCooldown
+
+    protocol = McpSdkProtocol(timeout_seconds=2)
+
+    def respond(request):
+        assert str(request.url) == DEFAULT_ENDPOINT and request.method == 'GET'
+        return httpx.Response(429, headers={'Retry-After': '1200'})
+
+    def client(**kwargs):
+        return httpx.AsyncClient(transport=httpx.MockTransport(respond), **kwargs)
+
+    protocol.httpx = SimpleNamespace(AsyncClient=client)
+    with pytest.raises(CorosCooldown) as err:
+        asyncio.run(protocol.discover(DEFAULT_ENDPOINT))
+    assert err.value.seconds == 1200
+
+
 @pytest.fixture
 def metadata() -> OAuthMetadata:
     return OAuthMetadata(

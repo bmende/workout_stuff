@@ -207,6 +207,7 @@ coaching coros activity LABEL_ID --sport-type CODE
 coaching coros laps LABEL_ID --sport-type CODE
 coaching coros fetch-fit LABEL_ID --sport-type CODE
 coaching coros sync --start YYYY-MM-DD --end YYYY-MM-DD
+coaching coros drain
 coaching check-private-artifacts
 ```
 
@@ -215,8 +216,12 @@ Provider commands use `coaching <provider> <action>`; scheduling controls use
 help and invalid-command choice lists),
 including the selected-activity COROS workflow. New COROS activity/laps/FIT commands
 require an exact ID and sport code already returned by history. Selection and
-execution hold one writer lock. `coros sync` currently performs the same bounded,
-persisted history acquisition as `coros activities`; it does not download FITs.
+execution hold one writer lock. `coros activities` prints the raw identity pairs and
+queues eligible FIT jobs without downloading them. `coros sync` queries history once
+and drains oldest-due FIT jobs, including work outside that window. `coros drain`
+skips history. Manual sync and drain accept `--max-attempts` (1–10, default 5).
+Reports separate history coverage from FIT progress; no response proves that the
+window is complete. Scheduling remains disabled unless explicitly enabled.
 Strava activity queries take either, both, or neither UTC date bound (inclusive).
 `--limit` caps the total results (1–50, default 10), even with `--pages` greater
 than 1. Queries have no 31-day cutoff. Explicit `strava sync` requires both dates,
