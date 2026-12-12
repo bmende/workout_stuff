@@ -180,7 +180,9 @@ def test_cli_raw_history_and_managed_redaction(queue, monkeypatch, capsys):
     from coaching.cli import main
 
     commands, provider = queue
-    monkeypatch.setattr('coaching.coros_commands.CorosCommands', lambda *a, **kw: commands)
+    monkeypatch.setattr(
+        'coaching.coros_commands.CorosCommands.connected', lambda *a, **kw: commands,
+    )
     provider['history'] = [{**pairs('synthetic-label')[0], 'title': 'synthetic-private-title'}]
     prefix = ['--data-dir', str(commands.data_dir)]
     dates = ['--start', str(DAY1), '--end', str(DAY1)]

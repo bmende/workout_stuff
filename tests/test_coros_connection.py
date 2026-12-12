@@ -85,10 +85,7 @@ def test_mcp_metadata_discovery_preserves_rate_limit():
         assert str(request.url) == DEFAULT_ENDPOINT and request.method == 'GET'
         return httpx.Response(429, headers={'Retry-After': '1200'})
 
-    def client(**kwargs):
-        return httpx.AsyncClient(transport=httpx.MockTransport(respond), **kwargs)
-
-    protocol.httpx = SimpleNamespace(AsyncClient=client)
+    protocol.test_transport = httpx.MockTransport(respond)
     with pytest.raises(CorosCooldown) as err:
         asyncio.run(protocol.discover(DEFAULT_ENDPOINT))
     assert err.value.seconds == 1200

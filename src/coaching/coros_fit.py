@@ -165,7 +165,9 @@ def _retrieve(commands, value, allowed_hosts):
         _open_data_directory(commands.data_dir / "tmp", dirs)
         with tempfile.TemporaryDirectory(dir=commands.data_dir / "tmp") as directory:
             candidate = Path(directory) / "provider.fit"
-            receipt = download_fit(value, candidate, set(allowed_hosts), with_receipt=True)
+            receipt = commands._with_cooldown(lambda: download_fit(
+                value, candidate, set(allowed_hosts), with_receipt=True, budget=commands.budget,
+            ))
             fd = _open_data_directory(candidate.parent, dirs)
             return _private_bytes(fd, candidate.name, MAX_FIT_BYTES), receipt
 

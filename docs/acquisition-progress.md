@@ -162,13 +162,42 @@ Completed jobs are not continuously re-audited or automatically refreshed.
 Explicit single-activity fetch remains available; managed URL fallback is not.
 
 Managed invocations default to five FIT attempts, accept up to ten manually, and
-inspect at most twice that many candidates. The 180-second monotonic admission
-window and 30-second MCP operation timeout are not hard whole-process deadlines.
-Saved history/detail/laps envelopes are capped at 2 MB and FIT envelopes at 68 MB;
-FIT validation uses the existing 50 MB file bound. These limits apply after MCP
-response materialization, not to total SDK HTTP bytes or request count. The
-shared local cap reserves at most 50 FIT tool invocations per rolling 24 hours,
-including failures/interruptions. A denial leaves the oldest job unchanged.
+inspect at most twice that many candidates. Manual and scheduled acquisition use
+one shared transport budget per run, even though individual reads open separate
+MCP sessions. By default it admits up to 120 HTTP exchanges: COROS discovery,
+OAuth and refresh, MCP initialization, tool inventory pages and calls, permitted
+redirects and retries, session traffic, and approved FIT URL downloads. This is
+an admission ceiling, not a rate throttle. The programmatic budget supports
+1–240 requests, up to 300 seconds, and byte limits no higher than the defaults.
+
+The usual 180-second monotonic window is checked at request admission and while
+consuming bodies. Managed MCP operations have a 30-second foreground timeout;
+if it fires after the transport window has elapsed, the run reports a time-budget
+stop. A failed or cancelled foreground operation skips network session teardown.
+After an RPC completes, session teardown has its own one-second timeout: a stalled
+DELETE does not discard the result, but caller cancellation still propagates.
+These timeouts are not hard deadlines for in-flight I/O, DNS, JSON/FIT parsing,
+or local storage.
+MCP bodies are limited before buffering or SSE parsing: wire and decoded
+body bytes each have a 72 MiB per-response and 384 MiB per-run ceiling. MCP accepts
+identity and bounded gzip; approved FIT URL downloads remain identity-only and
+close redirect bodies without reading them. Headers, TLS framing, and local
+parser memory are not included in those byte counters. The SDK closes a successful
+SSE response at its final RPC event rather than waiting for EOF. Consumed bytes are
+bounded and detectable framing errors are rejected, but unread bytes and EOF-only
+checks (such as a missing trailing gzip checksum or short Content-Length) do not
+invalidate a completed SSE event. Tool input schemas resolve locally, including
+local JSON references; unknown schema resources are never fetched.
+
+Saved history/detail/laps envelopes are still capped at 2 MB and FIT envelopes at
+68 MB; FIT validation retains the existing 50 MB file bound and parser limits.
+A transport budget stop is reported separately from provider failure; an already
+successful final response is still saved. Metadata and tool HTTP 429 responses
+persist a shared cooldown using `Retry-After` when available. The separate local
+quota reserves at most 50 logical FIT attempts per rolling 24 hours. Connected
+reads reserve immediately before the first admitted FIT tool POST, including
+failed/interrupted attempts, but not if discovery or setup exhausts the budget.
+A quota denial leaves the oldest job unchanged.
 The legacy fixed counter can conservatively restrict admission for up to two days
 from its saved window start; a backward wall clock fails closed. This is not a
 claim about the provider's own quota. No unverified FIT absence or detail schema

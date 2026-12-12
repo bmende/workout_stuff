@@ -8,6 +8,7 @@ from .coros_connection import CorosAuthError, CorosConnectionError, CorosCooldow
 from .coros_fit import CorosFitBlocked, fetch_fit
 from .coros_queue_schema import MAX_ATTEMPTS
 from .coros_quota import CorosFitQuotaExceeded
+from .coros_transport import CorosBudgetStop
 from .downloads import DownloadError
 
 DEFAULT_ATTEMPTS = 5
@@ -45,7 +46,7 @@ def _drain(commands, limit, deadline):
         try:
             result = fetch_fit(commands, pair=pair, source_id=source_id, on_admit=admit,
                                allow_request=attempts < MAX_ATTEMPTS)
-        except (CorosFitQuotaExceeded, CorosAuthError, CorosCooldown) as exc:
+        except (CorosFitQuotaExceeded, CorosAuthError, CorosCooldown, CorosBudgetStop) as exc:
             # Rolling quota denial happens before the job reservation. Provider-wide
             # blocks may be returned by an admitted transport: retain that quota slot.
             counts['attempted'] += attempts - job['attempts']
@@ -82,6 +83,8 @@ def _drain(commands, limit, deadline):
 
 
 def _stop(exc):
+    if isinstance(exc, CorosBudgetStop):
+        return 'budget', exc.reason
     if isinstance(exc, CorosAuthError):
         return 'authorization', None
     return ('fit_quota' if isinstance(exc, CorosFitQuotaExceeded) else 'provider_cooldown',
@@ -107,6 +110,9 @@ def sync_coros(commands, *, start=None, end=None, limit=20, sport_type_codes=Non
                 try:
                     _, coverage = commands.discover(start, end, limit=limit,
                                                     sport_type_codes=sport_type_codes)
+                except CorosBudgetStop as exc:
+                    stop = _stop(exc)
+                    coverage = {'state': 'deferred', 'reason': 'budget', 'limit': limit}
                 except (CorosAuthError, CorosCooldown) as exc:
                     stop = _stop(exc)
                     coverage = {'state': 'blocked', 'reason': stop[0], 'limit': limit}
@@ -118,6 +124,9 @@ def sync_coros(commands, *, start=None, end=None, limit=20, sport_type_codes=Non
             counts = dict(attempted=0, downloaded=0, verified=0, retry=0, blocked=0, exhausted=0)
             if stop is None:
                 counts, stop = _drain(commands, max_attempts, deadline)
+            if commands.budget is not None and commands.budget.cooldown is not None:
+                # A session listener/cleanup can get 429 after an RPC succeeded.
+                stop = _stop(commands.budget.cooldown)
             with commands.store.connection() as db:
                 backlog = dict(db.execute(
                     'SELECT state,count(*) FROM coros_fit_jobs GROUP BY state'
@@ -127,6 +136,8 @@ def sync_coros(commands, *, start=None, end=None, limit=20, sport_type_codes=Non
             if stop:
                 reason, until = stop
                 result['stop'] = reason
+                if reason == 'budget' and isinstance(until, str):
+                    result['budget_reason'] = until
                 if type(until) in (int, float) and math.isfinite(until):
                     result['cooldown_until'] = until
             result['provider_failure'] = coverage['state'] in ('error', 'blocked') or bool(

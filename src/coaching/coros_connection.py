@@ -22,6 +22,18 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+from .coros_quota import CorosFitQuotaExceeded
+from .coros_transport import (
+    CorosBudgetStop,
+    CorosTransportBudget,
+    bound_response,
+)
+from .coros_transport import (
+    CorosConnectionError as CorosConnectionError,
+)
+from .coros_transport import (
+    CorosCooldown as CorosCooldown,
+)
 from .oauth import TokenStore
 
 DEFAULT_ENDPOINT = "https://mcp.coros.com/mcp"
@@ -34,11 +46,8 @@ ALLOWED_ENDPOINTS = frozenset(
     }
 )
 _TIMEOUT_SECONDS = 300.0
+_CLEANUP_SECONDS = 1.0
 _MAX_TOOL_PAGES = 100
-
-
-class CorosConnectionError(RuntimeError):
-    """A non-sensitive error suitable for terminal output."""
 
 
 class CorosAuthError(CorosConnectionError):
@@ -47,20 +56,6 @@ class CorosAuthError(CorosConnectionError):
 
 class CorosSchemaError(CorosConnectionError):
     """The approved operation does not match the advertised schema."""
-
-
-class CorosCooldown(CorosConnectionError):
-    def __init__(self, *, seconds=900, retry_at=None):
-        super().__init__('COROS provider cooldown is active')
-        self.seconds, self.retry_at = seconds, retry_at
-
-
-async def _check_rate_response(response):
-    if response.status_code == 429:
-        from .strava import _retry_after_seconds
-
-        delay = _retry_after_seconds(response.headers.get('Retry-After'), now=time.time())
-        raise CorosCooldown(seconds=900 if delay is None else max(1, delay))
 
 
 APPROVED_OPERATION_TOOLS = frozenset(
@@ -342,8 +337,12 @@ class _LoopbackCallback:
 
 
 class McpSdkProtocol:
-    def __init__(self, *, timeout_seconds: float):
+    def __init__(self, *, timeout_seconds: float, budget=None, test_transport=None,
+                 on_tool_admit=None):
         self.timeout_seconds = timeout_seconds
+        self.budget = budget if budget is not None else CorosTransportBudget()
+        self.test_transport = test_transport
+        self.on_tool_admit = on_tool_admit
         try:
             import httpx
             from mcp.client.auth.oauth2 import OAuthClientProvider
@@ -377,9 +376,17 @@ class McpSdkProtocol:
         )
 
     async def discover(self, endpoint: str) -> OAuthMetadata:
+        async def admit(request):
+            self.budget.admit()
+
+        async def check(response):
+            self.budget.check_status(response.status_code, response.headers)
+            bound_response(response, self.budget, lambda exc: None)
+
         async with self.httpx.AsyncClient(
-            follow_redirects=False, timeout=self.timeout_seconds,
-            event_hooks={'response': [_check_rate_response]},
+            follow_redirects=False, timeout=self.timeout_seconds, trust_env=False,
+            transport=self.test_transport, headers={'Accept-Encoding': 'gzip, identity'},
+            event_hooks={'request': [admit], 'response': [check]},
         ) as client:
             response = await client.get(endpoint)
             if response.status_code == 403:
@@ -445,6 +452,7 @@ class McpSdkProtocol:
         redirect_handler: Any | None = None,
         callback_handler: Any | None = None,
         operation: McpOperation | None = None,
+        operation_deadline: float | None = None,
     ) -> tuple[list[dict[str, Any]], str | None] | tuple[list[dict[str, Any]], str | None, Any]:
         """Initialize an MCP session and optionally perform one approved read operation.
 
@@ -478,8 +486,30 @@ class McpSdkProtocol:
         protected_metadata_url = f"{urlparse(endpoint).scheme}://{urlparse(endpoint).netloc}/.well-known/oauth-protected-resource{urlparse(endpoint).path}"
         oauth_metadata_url = f"{urlparse(metadata.issuer).scheme}://{urlparse(metadata.issuer).netloc}/.well-known/oauth-authorization-server{urlparse(metadata.issuer).path.rstrip('/')}"
         base_provider = self.OAuthClientProvider
+        completed = None
+        owner = asyncio.current_task()
+        initial_cancels = owner.cancelling() if owner is not None else 0
+        operation_timeout = asyncio.timeout_at(operation_deadline)
+
+        def check_cleanup(request):
+            if request.method == 'DELETE' and (
+                completed is None or (owner is not None and owner.cancelling() > initial_cancels)
+            ):
+                raise CorosConnectionError('COROS session termination skipped')
 
         class VettedOAuthClientProvider(base_provider):
+            def async_auth_flow(provider_self, request):
+                # Reject before the SDK can acquire the OAuth lock or refresh.
+                check_cleanup(request)
+                return super().async_auth_flow(request)
+
+            async def _initialize(provider_self: Any) -> None:
+                await super()._initialize()
+                tokens = provider_self.context.current_tokens
+                if tokens is not None:
+                    # MCP 1.30 loads tokens without restoring their expiry clock.
+                    provider_self.context.update_token_expiry(tokens)
+
             async def _handle_protected_resource_response(
                 provider_self: Any, response: Any
             ) -> bool:
@@ -535,17 +565,52 @@ class McpSdkProtocol:
             ):
                 raise CorosConnectionError("COROS bearer tokens cannot cross resource boundaries")
 
-        cooldown = None
         rejected = False
+        failure = None
+        tool_admitted = False
+
+        def foreground(request):
+            # A standalone SSE listener and session cleanup are best effort. A
+            # resumed response to a POST (Last-Event-ID) is foreground work.
+            return request.method == 'POST' or 'last-event-id' in request.headers
+
+        def record_failure(request, exc, *, wake=False):
+            nonlocal failure
+            if foreground(request) and failure is None:
+                failure = exc
+                if wake and owner is not None:
+                    # MCP 1.30 catches SSE iteration errors without completing the
+                    # pending RPC. Wake this operation rather than waiting for timeout.
+                    owner.cancel()
+
+        async def admit_request(request):
+            nonlocal tool_admitted
+            check_cleanup(request)
+            await validate_request(request)
+            before_send = None
+            if (self.on_tool_admit is not None and not tool_admitted
+                    and request.method == 'POST' and str(request.url) == endpoint
+                    and json.loads(request.content).get('method') == 'tools/call'):
+                before_send = self.on_tool_admit
+            try:
+                self.budget.admit(before_send)
+            except (CorosBudgetStop, CorosFitQuotaExceeded, CorosCooldown) as exc:
+                record_failure(request, exc, wake=True)
+                raise
+            if before_send is not None:
+                tool_admitted = True
 
         async def check_response(response):
-            nonlocal cooldown, rejected
+            nonlocal rejected
+            request = response.request
             try:
-                await _check_rate_response(response)
-            except CorosCooldown as exc:
-                cooldown = exc
+                self.budget.check_status(response.status_code, response.headers)
+                bound_response(response, self.budget,
+                               lambda exc: record_failure(request, exc, wake=True))
+            except CorosConnectionError as exc:
+                record_failure(request, exc, wake=True)
                 raise
-            if not interactive and str(response.request.url) == endpoint:
+            if not interactive and str(request.url) == endpoint:
                 if response.status_code == 403:
                     rejected = True
                     raise CorosAuthError('COROS authorization was rejected')
@@ -559,16 +624,19 @@ class McpSdkProtocol:
                 auth=provider,
                 follow_redirects=False,
                 timeout=self.timeout_seconds,
-                event_hooks={"request": [validate_request], "response": [check_response]},
+                trust_env=False,
+                transport=self.test_transport,
+                headers={'Accept-Encoding': 'gzip, identity'},
+                event_hooks={"request": [admit_request], "response": [check_response]},
             )
         else:
             http_client.auth = provider
-            http_client.event_hooks.setdefault("request", []).append(validate_request)
+            http_client.event_hooks.setdefault("request", []).append(admit_request)
             http_client.event_hooks.setdefault('response', []).append(check_response)
         try:
             if callback:
                 callback.start()
-            async with http_client:
+            async with operation_timeout, http_client:
                 async with self.streamable_http_client(endpoint, http_client=http_client) as (
                     read,
                     write,
@@ -610,13 +678,18 @@ class McpSdkProtocol:
                                         )
                                     from jsonschema import validate
                                     from jsonschema.exceptions import SchemaError, ValidationError
+                                    from referencing import Registry
+                                    from referencing.exceptions import Unresolvable
 
                                     live_tool = next(
                                         t for t in tools if t.get("name") == operation.tool_name
                                     )
                                     try:
-                                        validate(operation.arguments, live_tool["inputSchema"])
-                                    except (KeyError, SchemaError, ValidationError):
+                                        # Registry() denies retrieval of unknown resources. Local
+                                        # fragments still resolve against the advertised document.
+                                        validate(operation.arguments, live_tool['inputSchema'],
+                                                 registry=Registry())
+                                    except (KeyError, SchemaError, ValidationError, Unresolvable):
                                         raise CorosSchemaError(
                                             'COROS live input schema requires review'
                                         ) from None
@@ -625,13 +698,25 @@ class McpSdkProtocol:
                                     )
                                     result = response.model_dump(by_alias=True, mode="json")
                                 version = getattr(initialized.serverInfo, "version", None)
-                                if operation is None:
-                                    return tools, version
-                                return tools, version, result
+                                completed = ((tools, version) if operation is None
+                                             else (tools, version, result))
+                                operation_timeout.reschedule(
+                                    asyncio.get_running_loop().time() + _CLEANUP_SECONDS,
+                                )
+                                return completed
                         raise CorosSchemaError("COROS returned too many tool pages")
         except (Exception, asyncio.CancelledError) as exc:
-            if cooldown is not None:
-                raise cooldown from None
+            if (completed is not None and isinstance(exc, TimeoutError)
+                    and operation_timeout.expired()):
+                # asyncio.timeout converted its own cancellation after the SDK
+                # and client unwound; independent cancellation still propagates.
+                return completed
+            if completed is not None and isinstance(exc, asyncio.CancelledError):
+                raise
+            if self.budget.cooldown is not None:
+                raise self.budget.cooldown from None
+            if failure is not None:
+                raise failure from None
             if rejected:
                 raise CorosAuthError('COROS authorization was rejected') from None
             if isinstance(exc, ExceptionGroup) and exc.subgroup(CorosSchemaError) is not None:
@@ -649,21 +734,30 @@ async def _open_or_print(url: str, print_url: bool) -> None:
         raise CorosConnectionError("could not open the COROS authorization page")
 
 
-async def _discover_async(
-    data_dir: Path, *, interactive: bool, endpoint: str, print_url: bool, timeout_seconds: float
-) -> dict[str, Any]:
+async def _discover_resource(sdk, endpoint, deadline):
     endpoint = _validate_endpoint(endpoint)
-    sdk = McpSdkProtocol(timeout_seconds=timeout_seconds)
-    metadata = await sdk.discover(endpoint)
-    if endpoint == DEFAULT_ENDPOINT and metadata.resource != endpoint:
-        # The global COROS challenge may select a documented regional resource.
-        # Re-discover there rather than reusing tokens or accepting arbitrary URLs.
-        endpoint = _validate_endpoint(metadata.resource)
+    async with asyncio.timeout_at(deadline):
         metadata = await sdk.discover(endpoint)
-    metadata = _validate_metadata(endpoint, metadata)
+        if endpoint == DEFAULT_ENDPOINT and metadata.resource != endpoint:
+            # Re-discover at the approved regional resource before using its tokens.
+            endpoint = _validate_endpoint(metadata.resource)
+            metadata = await sdk.discover(endpoint)
+    return endpoint, _validate_metadata(endpoint, metadata)
+
+
+async def _discover_async(
+    data_dir: Path, *, interactive: bool, endpoint: str, print_url: bool, timeout_seconds: float,
+    budget=None,
+) -> dict[str, Any]:
+    sdk = McpSdkProtocol(timeout_seconds=timeout_seconds, **(
+        {} if budget is None else {'budget': budget}
+    ))
+    deadline = asyncio.get_running_loop().time() + timeout_seconds
+    endpoint, metadata = await _discover_resource(sdk, endpoint, deadline)
     store = PrivateConnectionStore(data_dir, metadata, sdk)
     tools, server_version = await sdk.run(
-        endpoint, metadata, store, interactive=interactive, print_url=print_url
+        endpoint, metadata, store, interactive=interactive, print_url=print_url,
+        operation_deadline=deadline,
     )
     if not isinstance(tools, list):
         raise CorosConnectionError("COROS returned an invalid tool inventory")
@@ -672,18 +766,17 @@ async def _discover_async(
 
 
 async def _invoke_operation_async(
-    data_dir: Path, operation: McpOperation, *, endpoint: str, timeout_seconds: float
+    data_dir: Path, operation: McpOperation, *, endpoint: str, timeout_seconds: float,
+    budget=None, test_transport=None, on_tool_admit=None,
 ) -> Any:
-    endpoint = _validate_endpoint(endpoint)
-    sdk = McpSdkProtocol(timeout_seconds=timeout_seconds)
-    metadata = await sdk.discover(endpoint)
-    if endpoint == DEFAULT_ENDPOINT and metadata.resource != endpoint:
-        endpoint = _validate_endpoint(metadata.resource)
-        metadata = await sdk.discover(endpoint)
-    metadata = _validate_metadata(endpoint, metadata)
+    sdk = McpSdkProtocol(timeout_seconds=timeout_seconds, budget=budget,
+                         test_transport=test_transport, on_tool_admit=on_tool_admit)
+    deadline = asyncio.get_running_loop().time() + timeout_seconds
+    endpoint, metadata = await _discover_resource(sdk, endpoint, deadline)
     store = PrivateConnectionStore(data_dir, metadata, sdk)
     _tools, _version, result = await sdk.run(
-        endpoint, metadata, store, interactive=False, print_url=False, operation=operation
+        endpoint, metadata, store, interactive=False, print_url=False, operation=operation,
+        operation_deadline=deadline,
     )
     return result
 
@@ -694,6 +787,9 @@ def invoke_coros_operation(
     *,
     endpoint: str = DEFAULT_ENDPOINT,
     timeout_seconds: float = _TIMEOUT_SECONDS,
+    budget: CorosTransportBudget | None = None,
+    test_transport=None,
+    on_tool_admit=None,
 ) -> Any:
     """Synchronously invoke one application-approved MCP operation with stored OAuth.
 
@@ -701,18 +797,17 @@ def invoke_coros_operation(
     outside :class:`McpOperation`'s fixed read-only allowlist.
     """
     logging.getLogger("mcp").setLevel(logging.CRITICAL)
+    budget = budget if budget is not None else CorosTransportBudget()
     try:
-        return asyncio.run(
-            asyncio.wait_for(
-                _invoke_operation_async(
-                    data_dir, operation, endpoint=endpoint, timeout_seconds=timeout_seconds
-                ),
-                timeout_seconds,
-            )
-        )
-    except CorosConnectionError:
+        return asyncio.run(_invoke_operation_async(
+            data_dir, operation, endpoint=endpoint,
+            timeout_seconds=timeout_seconds, budget=budget, test_transport=test_transport,
+            on_tool_admit=on_tool_admit,
+        ))
+    except (CorosConnectionError, CorosFitQuotaExceeded):
         raise
     except TimeoutError:
+        budget.check_time()
         raise CorosConnectionError("COROS connection timed out") from None
     except RuntimeError as exc:
         if "asyncio.run()" in str(exc):
@@ -731,25 +826,20 @@ def discover_coros(
     endpoint: str = DEFAULT_ENDPOINT,
     print_url: bool = False,
     timeout_seconds: float = _TIMEOUT_SECONDS,
+    budget: CorosTransportBudget | None = None,
 ) -> dict[str, Any]:
     """Synchronously authorize only on explicit request and list MCP tool schemas."""
     logging.getLogger("mcp").setLevel(logging.CRITICAL)
+    budget = budget if budget is not None else CorosTransportBudget()
     try:
-        return asyncio.run(
-            asyncio.wait_for(
-                _discover_async(
-                    data_dir,
-                    interactive=interactive,
-                    endpoint=endpoint,
-                    print_url=print_url,
-                    timeout_seconds=timeout_seconds,
-                ),
-                timeout_seconds,
-            )
-        )
+        return asyncio.run(_discover_async(
+            data_dir, interactive=interactive, endpoint=endpoint,
+            print_url=print_url, timeout_seconds=timeout_seconds, budget=budget,
+        ))
     except CorosConnectionError:
         raise
     except TimeoutError:
+        budget.check_time()
         raise CorosConnectionError("COROS connection timed out") from None
     except RuntimeError as exc:
         if "asyncio.run()" in str(exc):

@@ -99,6 +99,8 @@ def _pinned_response(
     resolver: Resolver,
     deadline: float,
     connect_timeout: float,
+    *,
+    budget=None,
 ) -> tuple[http.client.HTTPResponse, _PinnedHTTPSConnection]:
     """Open one request using an IP resolved immediately before its TCP connection."""
     parsed = urlparse(url)
@@ -108,6 +110,8 @@ def _pinned_response(
     # address is passed directly to create_connection so it cannot be re-resolved.
     _family, address = _public_addresses(host, resolver)[0]
     timeout = min(connect_timeout, _remaining(deadline))
+    if budget is not None:
+        budget.admit()
     connection = _PinnedHTTPSConnection(host, address, timeout)
     target = parsed.path or "/"
     if parsed.query:
@@ -211,6 +215,7 @@ def download_fit(
     test_transport: httpx.MockTransport | None = None,
     client: object | None = None,
     with_receipt: bool = False,
+    budget=None,
 ) -> Path | _DownloadReceipt:
     """Download, fully validate, and atomically promote an approved FIT file.
 
@@ -236,14 +241,19 @@ def download_fit(
             # pins the immediately resolved address in _PinnedHTTPSConnection.
             if test_transport is not None:
                 assert_public_host(host, resolver)
+                if budget is not None:
+                    budget.admit()
                 response, closer = _mock_response(
                     current_url, test_transport, deadline, connect_timeout, read_timeout
                 )
             else:
                 response, closer = _pinned_response(
-                    current_url, resolver, deadline, connect_timeout
+                    current_url, resolver, deadline, connect_timeout, budget=budget
                 )
             try:
+                body = budget.body() if budget is not None else None
+                if budget is not None:
+                    budget.check_status(response.status_code, response.headers)
                 if 300 <= response.status_code < 400:
                     location = response.headers.get("location")
                     if not location:
@@ -264,6 +274,9 @@ def download_fit(
                 ):
                     raise DownloadError("FIT download exceeds byte limit")
 
+                if body is not None:
+                    body.check_length(expected_length)
+
                 fd, temporary_name = tempfile.mkstemp(
                     dir=destination.parent, prefix=f".{destination.name}.", suffix=".download.tmp"
                 )
@@ -273,6 +286,9 @@ def download_fit(
                 with os.fdopen(fd, "wb") as file:
                     for chunk in _iter_response_bytes(response, deadline):
                         total += len(chunk)
+                        if body is not None:
+                            body.charge('raw_bytes', len(chunk))
+                            body.charge('decoded_bytes', len(chunk))
                         if total > max_bytes:
                             raise DownloadError("FIT download exceeds byte limit")
                         file.write(chunk)

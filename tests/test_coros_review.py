@@ -73,7 +73,9 @@ def test_scheduler_reports_coros_failures_and_honors_retry(
 def test_managed_cli_reports_failure_nonzero(queue, monkeypatch, capsys):
     commands, provider = queue
     provider['history'] = CorosAuthError('synthetic private')
-    monkeypatch.setattr('coaching.coros_commands.CorosCommands', lambda *a, **kw: commands)
+    monkeypatch.setattr(
+        'coaching.coros_commands.CorosCommands.connected', lambda *a, **kw: commands,
+    )
     args = ['--data-dir', str(commands.data_dir), 'coros', 'sync', '--start', str(DAY1),
             '--end', str(DAY1)]
     assert main(args) == 1
@@ -264,11 +266,7 @@ def test_real_mcp_inventory_and_metadata_failures(queue, monkeypatch, forbidden)
                                  'inputSchema': 'not-an-object'}]}
         return httpx.Response(200, json={'jsonrpc': '2.0', 'id': payload['id'], 'result': result})
 
-    def client(**kwargs):
-        return httpx.AsyncClient(transport=httpx.MockTransport(respond), **kwargs)
-
-    protocol = McpSdkProtocol(timeout_seconds=2)
-    protocol.httpx = SimpleNamespace(AsyncClient=client)
+    protocol = McpSdkProtocol(timeout_seconds=2, test_transport=httpx.MockTransport(respond))
     PrivateConnectionStore(commands.data_dir, metadata, protocol)._save({
         'token': {'access_token': 'synthetic-access', 'token_type': 'Bearer'},
     })

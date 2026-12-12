@@ -41,12 +41,10 @@ def provider_jobs(settings, store, *, clock=lambda: datetime.now(UTC)):
 
         def coros():
             end = clock().date()
-            commands = CorosCommands(
+            commands = CorosCommands.connected(
                 settings.data_dir,
                 store,
-                lambda operation: invoke_coros_operation(
-                    settings.data_dir, operation, timeout_seconds=30,
-                ),
+                invoke=invoke_coros_operation,
                 writer_locked=True,
                 clock=lambda: clock().timestamp(),
             )

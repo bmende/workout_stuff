@@ -699,15 +699,14 @@ def main(argv: list[str] | None = None) -> int:
         from .coros_commands import CorosCommandError, CorosCommands
         from .coros_connection import CorosConnectionError, invoke_coros_operation
         from .coros_queue import sync_coros
+        from .coros_transport import CorosBudgetStop
 
         managed = args.command in {'coros-sync', 'coros-drain'}
 
-        def invoke(operation):
-            if managed:
-                return invoke_coros_operation(settings.data_dir, operation, timeout_seconds=30)
-            return invoke_coros_operation(settings.data_dir, operation)
-
-        commands = CorosCommands(settings.data_dir, store, invoke)
+        commands = CorosCommands.connected(
+            settings.data_dir, store, invoke=invoke_coros_operation,
+            timeout_seconds=30 if managed else 180,
+        )
         try:
             if getattr(args, "explicit_coros_pair", False):
                 output = _coros_pair_command(commands, args)
@@ -737,24 +736,34 @@ def main(argv: list[str] | None = None) -> int:
                 )
             else:
                 output = commands.laps()
+        except CorosBudgetStop as exc:
+            output = {'provider': 'coros', 'stop': 'budget', 'budget_reason': exc.reason}
         except (CorosCommandError, CorosConnectionError, ProcessLocked, ValueError) as exc:
             message = 'COROS acquisition failed' if managed else f'COROS query failed: {exc}'
             print(message, file=sys.stderr)
             return 1
         print(json.dumps(output, sort_keys=True))
-        return int(managed and output['provider_failure'])
+        return int(managed and output.get('provider_failure', False))
     if args.command in {"coros-authorize", "coros-tools"}:
+        from time import time
+
         from .coros_connection import CorosConnectionError, discover_coros
+        from .coros_transport import CorosBudgetStop, CorosTransportBudget, call_with_cooldown
         from .oauth import OAuthError
 
         try:
             with exclusive_lock(settings.data_dir / ".writer.lock"):
-                inventory = discover_coros(
+                interactive = args.command == 'coros-authorize'
+                budget = CorosTransportBudget(seconds=300 if interactive else 180)
+                inventory = call_with_cooldown(store, time, lambda: discover_coros(
                     settings.data_dir,
                     interactive=args.command == "coros-authorize",
                     endpoint=args.endpoint,
                     print_url=getattr(args, "print_url", False),
-                )
+                    budget=budget,
+                ), budget=budget)
+        except CorosBudgetStop as exc:
+            inventory = {'provider': 'coros', 'stop': 'budget', 'budget_reason': exc.reason}
         except (CorosConnectionError, OAuthError, ProcessLocked) as exc:
             print(f"COROS connection failed: {exc}", file=sys.stderr)
             return 1

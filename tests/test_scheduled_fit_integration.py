@@ -41,6 +41,8 @@ def test_manual_and_queued_fit_share_verified_completion(tmp_path, monkeypatch):
                 }
             }
         assert operation.tool_name == "downloadActivityFitFiles"
+        if kwargs.get('on_tool_admit') is not None:
+            kwargs['on_tool_admit']()
         assert operation.arguments in (
             {"labelId": "run", "sportType": 100, "limit": 1},
             {"labelId": "ride", "sportType": 200, "limit": 1},

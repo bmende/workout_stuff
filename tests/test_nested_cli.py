@@ -108,7 +108,7 @@ def test_coros_nested_pair_execution(commands, monkeypatch, action):  # noqa: F8
 def test_nested_coros_main_dispatch(commands, monkeypatch, capsys, action):  # noqa: F811
     service, invoker, _ = commands
     service.history(date(2025, 1, 1), date(2025, 1, 2))
-    monkeypatch.setattr("coaching.coros_commands.CorosCommands", lambda *a, **kw: service)
+    monkeypatch.setattr("coaching.coros_commands.CorosCommands.connected", lambda *a, **kw: service)
     options = []
     if action == "fetch-fit":
         options = ["--url-delivery", "--approved-host", "verified.example"]

@@ -20,11 +20,12 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
-from .coros_connection import APPROVED_OPERATION_TOOLS, CorosCooldown, McpOperation
+from .coros_connection import APPROVED_OPERATION_TOOLS, McpOperation, invoke_coros_operation
 from .coros_history import persist_history
 from .coros_quota import CorosCommandError as CorosCommandError
 from .coros_quota import CorosFitQuotaExceeded as CorosFitQuotaExceeded
 from .coros_quota import reserve_fit
+from .coros_transport import CorosTransportBudget, call_with_cooldown
 from .legacy_fit import _DIR_FLAGS, _open_data_directory, _private_directory, _Unresolved
 from .locks import exclusive_lock
 from .storage import Store
@@ -296,10 +297,33 @@ class CorosCommands:
         *,
         writer_locked: bool = False,
         clock=None,
+        budget=None,
+        connected_invoke=None,
     ):
         self.data_dir, self.store, self.invoke = data_dir, store, invoke
+        self.budget = budget
+        self.connected_invoke = connected_invoke
         self.writer_locked = writer_locked
         self.clock = clock if clock is not None else lambda: time.time()
+
+    @classmethod
+    def connected(cls, data_dir, store, *, budget=None, transport=None, timeout_seconds=30,
+                  invoke=invoke_coros_operation, **kwargs):
+        """Construct a command service for one invocation, with optional offline injection."""
+        budget = budget if budget is not None else CorosTransportBudget()
+
+        def connected_invoke(operation, before_send):
+            return invoke(data_dir, operation, budget=budget, on_tool_admit=before_send,
+                          timeout_seconds=timeout_seconds, **(
+                              {} if transport is None else {'test_transport': transport}
+                          ))
+
+        return cls(
+            data_dir, store, None, budget=budget, connected_invoke=connected_invoke, **kwargs,
+        )
+
+    def _with_cooldown(self, call):
+        return call_with_cooldown(self.store, self.clock, call, budget=self.budget)
 
     def _writer_lock(self):
         from contextlib import nullcontext
@@ -319,17 +343,16 @@ class CorosCommands:
             raise CorosCommandError("approved COROS tool is absent from saved schemas")
         _validate_arguments(schema, arguments)
         operation = McpOperation(tool, arguments)
-        cooldown = self.store.get_state('coros:cooldown_until')
-        if cooldown is not None and self.clock() < cooldown:
-            raise CorosCooldown(retry_at=cooldown)
-        if before_invoke is not None:
-            before_invoke()
-        try:
-            response = self.invoke(operation)
-        except CorosCooldown as exc:
-            until = exc.retry_at if exc.retry_at is not None else self.clock() + exc.seconds
-            self.store.set_state('coros:cooldown_until', until)
-            raise CorosCooldown(retry_at=until) from None
+
+        def call():
+            if self.connected_invoke is not None:
+                return self.connected_invoke(operation, before_invoke)
+            # Injected logical-only clients cannot report when a POST is sent.
+            if before_invoke is not None:
+                before_invoke()
+            return self.invoke(operation)
+
+        response = self._with_cooldown(call)
         provenance = _private_response(self.data_dir, tool, schema, arguments, response)
         if tool in _FIT_TOOLS:
             if isinstance(response, dict) and response.get("isError"):
