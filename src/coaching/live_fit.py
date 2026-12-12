@@ -19,6 +19,7 @@ from .legacy_fit import (
     _DIR_FLAGS,
     _MAX_JSON,
     LegacyFitStorageError,
+    _check_conflicts,
     _check_retained_identity,
     _Namespace,
     _object,
@@ -72,7 +73,7 @@ def fit_namespace(commands):
     return _namespace(commands.store, commands.data_dir)
 
 
-def checked_source(db, pair, *, snapshot=False):
+def checked_source(db, pair, *, snapshot=False, include_legacy=False):
     label, sport = pair["labelId"], str(pair["sportType"])
     row = db.execute(
         """SELECT id, sport, CASE WHEN length(CAST(raw_json AS BLOB))<=? THEN raw_json END,
@@ -89,7 +90,8 @@ def checked_source(db, pair, *, snapshot=False):
         or str(raw["sportType"]) != sport
     ):
         raise _Unresolved("source_identity_mismatch")
-    _check_retained_identity(db, row[0], label, sport)
+    check_identity = _check_conflicts if include_legacy else _check_retained_identity
+    check_identity(db, row[0], label, sport)
     if not snapshot:
         return row[0]
     if not isinstance(row[3], str) or not row[3].strip():

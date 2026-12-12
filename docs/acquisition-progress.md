@@ -242,3 +242,59 @@ activity/source linking and safe backup/restore workflows remain follow-ups,
 along with a runnable container persistence check. Container execution
 remains unverified where the daemon is unavailable. Scheduled acquisition has
 offline coverage only and remains disabled.
+
+## Schema 9: offline normalized evidence
+
+After an explicit `Store.migrate()`, local code can call
+`coaching.evidence_service.build_evidence(store, source_id, strava_snapshot_id=...)`
+or supply `coros_fit_acquisition_id` instead. Each invocation builds one exact input,
+including a historical snapshot if explicitly selected. No provider requests, background
+work, candidate search, eligibility, scoring, or decisions occur. The result carries
+local version/source IDs, parser and rules versions, a fingerprint, and limitation
+codes. It does not return the private samples or paths.
+
+Evidence rows are append-only, retain same-source references to the exact acquisitions,
+and do not replace the originals or create a current-evidence pointer. Rebuilds with
+the same inputs and versions are idempotent; a new parser or rules version creates a
+new row. The semantic fingerprint hashes normalized anchors, durations, sport/subtype,
+state intervals and actual retained time, distance and HR series. It does not hash
+acquisition IDs, refresh times, titles, GPS, cadence, or power.
+
+The `normalized-evidence-v3` builder rechecks that each Strava metadata fetch has the
+correct role and agrees with the streams' actual binding on source, anchor, and anchor
+generation. Fetch IDs may differ after a refresh if those checks still pass. Acquisition
+coherence is not proof that auxiliary streams align: the builder requires an explicit
+time basis in one keyed response and a matching `original_size` equal to the actual
+length on both streams. Resolution must match when supplied (it may be absent on both).
+Without that evidence, the time axis may be retained, but the auxiliary stream is
+excluded. Generic Strava rides or runs without a trainer flag have unknown subtype;
+explicit virtual and e-bike sport types retain their subtype.
+
+For COROS, the exact acquisition label and sport must agree with the current raw source
+and projected sport, bounded retained identity evidence, and legacy conflict checks.
+Harmless metadata refreshes do not invalidate the acquisition. The builder verifies the
+private FIT snapshot's exact bytes and parses those bytes with strict CRC/error handling.
+It uses native session, record, and timer fields, not developer aliases. Compressed
+header timestamps in these messages fail the build: the decoder's reconstruction can
+be seeded by a developer field and is not accepted as proof of a native clock. FIT
+subtypes are sport-specific (for example, treadmill is indoor running, not cycling).
+Native e-biking sport or a cycling session with a native e-bike subtype is classified
+as cycling/e-bike.
+Multiple sessions produce no combined timeline. An invalid clock or distance reset
+excludes the affected series; missing evidence is a limitation, not a contradiction.
+
+All offsets are measured from the native UTC start, not the first sample. Coverage uses
+the source start-to-end window: an observed edge needs valid endpoints at most 10 seconds
+apart; active coverage also requires the whole edge to lie in a known active interval.
+Strava moving intervals require agreement between adjacent boolean samples and are not
+FIT timer intervals. A valid native timer or moving total must fit between known active
+time and the coverage window minus known paused time. Unknown time can contribute any
+amount within those bounds. FIT uses the UTC session window, ignores out-of-window
+transitions (without carrying their state into the window), and allows 1 ms tolerance
+at either bound. Strava uses the elapsed window with no extra tolerance. On conflict,
+the builder preserves samples, observed coverage, and source intervals for diagnosis,
+but marks the matching state as unknown and reports zero active coverage. Missing edges
+are recorded per field, never interpolated. Each build is capped at 16 MB per stored
+Strava component and 200,000 points per matching stream;
+FIT uses the existing 50 MB file cap plus 250,000 decoded frames and 200,000 messages
+per retained message type. Oversize input fails without storing a truncated version.
