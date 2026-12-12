@@ -243,6 +243,58 @@ along with a runnable container persistence check. Container execution
 remains unverified where the daemon is unavailable. Scheduled acquisition has
 offline coverage only and remains disabled.
 
+## Schema 10: bounded local match suggestions
+
+`coaching matches assess SOURCE_ID` explicitly records cross-provider assessments for one
+local source. `coaching matches list` and `coaching matches show ASSESSMENT_ID` read
+historical results, not a live queue of current suggestions. Use `list --source SOURCE_ID`
+for assessments initiated from that source, and `--before ASSESSMENT_ID` to page backwards.
+`coaching evidence buildlocal SOURCE_ID --strava-snapshot SNAPSHOT_ID` or
+`--coros-fit-acquisition ACQUISITION_ID` normalizes one explicitly selected retained input.
+These commands don't fetch, link, merge, reject, or load provider credentials.
+
+The search uses indexed UTC starts from immutable summary and normalized evidence within
+±300 seconds, plus existing same-canonical links. It validates search hits against the same
+selected input used in comparison, not the compatibility start on the source record.
+It assesses at most 16 distinct candidates (`--limit` can lower this), with a separate
+32-hit bound per evidence index. Historical versions and same-provider summary hits can
+consume that budget; overflow means competitors may remain unassessed.
+
+Detailed comparison selects the current coherent Strava snapshot or the newest retained
+COROS FIT acquisition, **not** the newest usable FIT normalization. For that selected
+input, only its latest normalization row is considered: a newer unsupported or invalid
+row masks older supported rows. An unbuilt or unusable selection can fall back to the
+promoted immutable summary (legacy evidence only if no promoted summary exists), never
+an older normalized input. Explicit summary subtype is retained; COROS identity-only
+history supplies no FIT timing or sport measurements. Unanchored sources outside an
+existing group are not searchable. Multiple
+plausible results, an incomplete search, or an unassessed reverse competitor prevent a
+unique high suggestion. A high result is local to the searchable pool, not proof that
+all activities have been acquired or normalized.
+
+`local-match-v1` reports signed candidate-minus-source UTC start/end, elapsed,
+timer/moving time and total-distance residuals. Known sport or subtype disagreement and
+different canonical groups make a pair ineligible. Metadata hard limits are 90 s (start),
+120 s (end), max(120 s, 15%) for elapsed, max(120 s, 25%) for comparable timer/moving
+semantics, and max(300 m, 20%) for total distance. FIT timer and Strava moving time are
+not interchangeable: large cross-semantics differences are uncertainty. Unknown fields
+are not contradictions.
+
+Distance progression (m/s) and HR (bpm) use fixed 10-second UTC bins covered continuously
+by valid active samples in both inputs. Edges over 10 seconds, pauses, unknown activity
+state and missing samples break coverage. Endpoints use nearest samples within 2 seconds
+of each target and each other, never time shifting or interpolation. At least 60 seconds
+and 50% of the larger elapsed UTC span minus known pauses is required per channel; unknown
+time stays in the denominator. Median and 75th-percentile absolute residuals are reported.
+Strong conflicts (median at least 1.5 m/s or 18 bpm, or 75th percentile at least twice
+that) veto rather than averaging with positive evidence. Close series have a 75th
+percentile at most 0.45 m/s and 6 bpm, respectively. High requires both close series,
+close start (≤20 s), known compatible sport/subtype, sufficient metadata, and no detected
+ambiguity. Medium needs at least one close series (or is a downgraded high); low covers
+sparse or weak evidence and ineligible results. Bands are heuristics, not probabilities.
+There is no GPS or power scoring. Inputs above 24,000 points, 4 MB of normalized JSON,
+or seven days of duration are not compared as detailed evidence.
+
 ## Schema 9: offline normalized evidence
 
 After an explicit `Store.migrate()`, local code can call

@@ -183,6 +183,22 @@ offsets are nonnegative. Pagination reflects the current database, not a fixed
 snapshot. These commands perform no provider calls, but normal local initialization
 and migrations may write files. Displayed workout metadata is still private.
 
+## Local match suggestions
+
+Run `coaching init` to migrate an existing store, then use local source and assessment IDs:
+
+```sh
+coaching matches assess SOURCE_ID
+coaching matches list --source SOURCE_ID
+coaching matches show ASSESSMENT_ID
+```
+
+Assessment is deliberate and offline. List and show read historical results; they don't
+refresh evidence or create links. Summary-only results are provisional. To normalize one
+retained input without downloading anything, see `coaching evidence buildlocal --help`.
+See [the acquisition guide](docs/acquisition-progress.md#schema-10-bounded-local-match-suggestions)
+for eligibility, search limits, and how to interpret the heuristic confidence bands.
+
 ## Current commands
 
 ```bash

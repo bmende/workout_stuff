@@ -72,6 +72,12 @@ Stream-only analysis is explicitly limited analysis, not original-FIT analysis.
 A comparison report accepts only explicit user-confirmed Strava and COROS IDs.
 It records acquisition time, coverage, limitations, and parser provenance while
 excluding credentials and raw samples; an unavailable FIT is named incomplete.
+Local match assessments are separate from comparison reports. They report signed
+metadata residuals (candidate minus source) and coverage-qualified absolute residuals
+for distance progression (m/s) and heart rate (bpm). Missing coverage is uncertainty,
+not disagreement. Confidence bands are heuristics, not probabilities. See the
+[matching rules](acquisition-progress.md#schema-10-bounded-local-match-suggestions).
+
 Sport totals keep explicit run, outdoor ride, virtual ride, e-bike ride, and
 unknown classes separate. Records from different sources are only consolidated
 after a user-confirmed link; suggestions never silently merge totals.

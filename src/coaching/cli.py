@@ -23,6 +23,8 @@ from .authorization import AuthorizationError, authorize_strava
 from .config import ConfigurationError, Settings, configure_strava_credentials
 from .fit import MAX_FIT_BYTES, FitImportError, import_fit, review_fit
 from .locks import ProcessLocked, exclusive_lock
+from .match_cli import add_arguments as add_match_arguments
+from .match_cli import run as run_match_command
 from .oauth import TokenStore
 from .privacy import main as check_private_artifacts
 from .storage import INVENTORY_DEFAULT_LIMIT, INVENTORY_MAX_LIMIT, Store
@@ -72,6 +74,7 @@ def parser() -> argparse.ArgumentParser:
     sub = result.add_subparsers(dest="command", required=True)
     sub.add_parser("init", help="create private data directory and SQLite schema")
     sub.add_parser("status", help="show local status without provider calls")
+    add_match_arguments(sub)
     fit_import = sub.add_parser("import-fit", help="import an explicit local FIT or FIT.GZ file")
     fit_import.add_argument("path", type=Path)
     fit_review = sub.add_parser("review-fit", help="review a stored original FIT by SHA-256")
@@ -476,7 +479,14 @@ def _review_fit_command(args) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = parser().parse_args(argv)
+    command_parser = parser()
+    args, extras = command_parser.parse_known_args(argv)
+    if args.command in {"matches", "evidence"}:
+        if extras:
+            command_parser.error("invalid local review arguments (see --help)")
+        return run_match_command(args)
+    if extras:
+        command_parser.error(f"unrecognized arguments: {' '.join(extras)}")
     if args.command == "check-private-artifacts":
         return check_private_artifacts()
     if args.command == "review-fit":
