@@ -4,10 +4,10 @@ from datetime import datetime, timedelta
 from functools import partial
 
 import pytest
+from _evidence_support import START
 from _matching_support import LABEL, REMOTE_ID, TITLE, coros, links, pair, strava
 from _matching_support import local as local
 from test_match_suggestions import promote_summary
-from test_normalized_evidence import START
 
 from coaching import match_service, match_work
 from coaching.cli import main

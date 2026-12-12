@@ -3,7 +3,9 @@ import sqlite3
 from datetime import datetime, timedelta
 
 import pytest
-from test_normalized_evidence import START, snapshot, stream
+from _evidence_support import START, snapshot, stream
+from _evidence_support import retained_fit as retained_fit
+from _evidence_support import store as store
 
 from coaching import storage
 from coaching.cli import main
@@ -12,8 +14,6 @@ from coaching.match_output import listing, show
 from coaching.match_rules import compare
 from coaching.match_service import MatchError, _metadata, assess
 from coaching.normalized_evidence import normalize_fit
-
-pytest_plugins = ("test_normalized_evidence",)
 
 SECRET = "synthetic-hidden\x1b[31m-title"
 

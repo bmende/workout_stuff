@@ -8,8 +8,8 @@ from functools import partial
 
 import httpx
 import pytest
+from _evidence_support import START, definition, stream, workout_fit
 from test_coros_commands import TOOLS
-from test_normalized_evidence import START, definition, stream, workout_fit
 from test_storage_safety import _fit_crc
 
 from coaching import provider_jobs

@@ -4,8 +4,9 @@ import subprocess
 import sys
 
 import pytest
+from _evidence_support import START, snapshot, stream
+from _evidence_support import store as store
 from test_match_suggestions import SECRET, coro, promote_summary, strava
-from test_normalized_evidence import START, snapshot, stream
 
 from coaching import match_service, storage
 from coaching.cli import main
@@ -15,8 +16,6 @@ from coaching.match_decisions import review
 from coaching.match_output import listing, show
 from coaching.match_service import MatchError, assess
 from coaching.storage import Store
-
-pytest_plugins = ("test_normalized_evidence",)
 
 
 def assessment(store, source, candidate):

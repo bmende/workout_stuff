@@ -13,7 +13,16 @@ must succeed. Compare sorted node IDs after dropping only the file prefix up
 to the first `::`, retaining parameters and duplicates. Then run the moved
 tests and any modules that share their fixtures or helpers.
 
-Next, split oversized evidence and provider modules one at a time, keeping
-small cohesive modules intact. Use unique filenames and keep the current flat
+Normalized evidence tests are split by responsibility:
+
+- `test_normalized_strava_evidence.py`: stream alignment, coverage, and moving time.
+- `test_normalized_fit_evidence.py`: native FIT fields, clocks, timer state, and normalization budgets.
+- `test_evidence_build.py`: evidence identity, retained FIT verification, and Strava snapshot bindings.
+
+`_evidence_support.py` supplies synthetic data and the `store` and `retained_fit`
+fixtures. Import fixtures explicitly in the test modules that use them.
+
+Next, split oversized provider modules one at a time, keeping small cohesive
+modules intact. Use unique filenames and keep the current flat
 layout until a separate change can verify how shared imports will resolve in
 subdirectories.

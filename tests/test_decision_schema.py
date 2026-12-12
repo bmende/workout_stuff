@@ -1,16 +1,15 @@
 import sqlite3
 
 import pytest
+from _evidence_support import START
+from _evidence_support import store as store
 from test_match_decisions import assessment, execute
-from test_normalized_evidence import START
 
 from coaching import storage
 from coaching.match_decisions import review
 from coaching.match_output import listing, show
 from coaching.match_service import MatchError, _input, _save
 from coaching.storage import Store
-
-pytest_plugins = ("test_normalized_evidence",)
 
 
 @pytest.fixture(params=[0, 1])
