@@ -31,7 +31,7 @@ from .legacy_fit import (
     _Unresolved,
     _verify_file,
 )
-from .locks import ProcessLocked, exclusive_lock
+from .locks import ProcessLocked, _join_writer_lock, exclusive_lock
 from .sqlite_ids import next_positive_rowid_sql
 from .storage import utc_now
 
@@ -41,13 +41,15 @@ class LiveFitError(ValueError):
 
 
 @contextmanager
-def _namespace(store, directory, *, lock=False):
+def _namespace(store, directory, *, lock=False, join_writer=False):
     with ExitStack() as stack:
         try:
             data_fd = _open_data_directory(directory, stack)
             if store.path.parent.absolute() != directory.absolute():
                 raise _Unresolved("database_directory_mismatch")
-            if lock:
+            if join_writer:
+                stack.enter_context(_join_writer_lock(data_fd))
+            elif lock:
                 stack.enter_context(exclusive_lock(Path(".writer.lock"), dir_fd=data_fd))
             fd = os.open(
                 store.path.name,
@@ -67,6 +69,20 @@ def _namespace(store, directory, *, lock=False):
             raise LiveFitError(
                 "COROS FIT storage or retained identity could not be verified"
             ) from None
+
+
+@contextmanager
+def _migrated_namespace(store, *, migrate=False):
+    """Migrate only while owning the same checked lock used for local writes."""
+    with ExitStack() as stack:
+        if migrate:
+            directory = store.path.parent
+            directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+            fd = _open_data_directory(directory, stack)
+            stack.enter_context(_join_writer_lock(fd))
+            store.migrate()
+        with _namespace(store, store.path.parent, join_writer=True) as namespace:
+            yield namespace
 
 
 def fit_namespace(commands):

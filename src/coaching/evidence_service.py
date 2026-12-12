@@ -13,7 +13,7 @@ from .legacy_fit import _DIGEST
 from .live_fit import (
     LiveFitError,
     _directory,
-    _namespace,
+    _migrated_namespace,
     _original_matches,
     _parser_version,
     _verified_fit,
@@ -135,13 +135,12 @@ def _decode_fit(data):
                         raise EvidenceError("Chained FIT files are not normalized")
                 if not isinstance(frame, fitdecode.records.FitDataMessage):
                     continue
+                # Even ignored messages may influence fitdecode's compressed clock.
+                if frame.time_offset is not None:
+                    raise EvidenceError("Unsupported compressed FIT evidence timestamp")
                 expected = _FIT_FIELDS.get(frame.name)
                 if expected is None:
                     continue
-                # fitdecode may seed its compressed clock from developer field 253.
-                # A synthetic header timestamp does not prove a native clock anchor.
-                if frame.time_offset is not None:
-                    raise EvidenceError("Unsupported compressed FIT evidence timestamp")
                 records = messages[frame.name]
                 if len(records) >= MAX_POINTS:
                     raise EvidenceError("FIT evidence record budget exceeded")
@@ -223,31 +222,37 @@ def _save(db, source_id, ref_column, ref_id, parser, evidence, context):
                            tuple(evidence["limitations"]))
 
 
-def build_evidence(store, source_id, *, strava_snapshot_id=None, coros_fit_acquisition_id=None):
-    """Build one exact input after explicit Store migration; never fetch or emit raw data."""
+def _build(db, namespace, files, source_id, ref_id, use_strava):
+    """Normalize using the lock owner's checked namespace and transaction."""
+    pin = None
+    if use_strava:
+        column = 'strava_snapshot_id'
+        evidence, parser, context = _strava(db, source_id, ref_id)
+    else:
+        column = 'coros_fit_acquisition_id'
+        evidence, parser, context, pin = _coros(db, namespace, files, source_id, ref_id)
+    result = _save(db, source_id, column, ref_id, parser, evidence, context)
+    if pin is not None:
+        pin.check()
+    return result
+
+
+def build_evidence(store, source_id, *, strava_snapshot_id=None, coros_fit_acquisition_id=None,
+                   migrate=False):
+    """Build one exact local input; optionally migrate under the writer lock."""
     use_strava = strava_snapshot_id is not None
     ref_id = strava_snapshot_id if use_strava else coros_fit_acquisition_id
     if (use_strava == (coros_fit_acquisition_id is not None)
             or any(type(i) is not int or not 0 < i < 2**63 for i in (source_id, ref_id))):
         raise EvidenceError("Select one exact local evidence input and source")
     try:
-        with _namespace(store, store.path.parent, lock=True) as namespace, ExitStack() as files:
+        with _migrated_namespace(store, migrate=migrate) as namespace, ExitStack() as files:
             with namespace.connection() as db:
                 if not db.execute("SELECT 1 FROM schema_migrations WHERE version=9").fetchone():
                     raise EvidenceError("Migrate the store to schema 9 before building evidence")
                 # Identity checks and version insertion must see the same database state.
                 db.execute("BEGIN IMMEDIATE")
-                pin = None
-                if use_strava:
-                    column = "strava_snapshot_id"
-                    evidence, parser, context = _strava(db, source_id, ref_id)
-                else:
-                    column = "coros_fit_acquisition_id"
-                    evidence, parser, context, pin = _coros(db, namespace, files, source_id, ref_id)
-                result = _save(db, source_id, column, ref_id, parser, evidence, context)
-                if pin is not None:
-                    pin.check()
-                return result
+                return _build(db, namespace, files, source_id, ref_id, use_strava)
     except (LiveFitError, ProcessLocked):
         message = "Local evidence storage or retained FIT could not be verified"
         raise EvidenceError(message) from None

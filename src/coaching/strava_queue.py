@@ -349,7 +349,18 @@ def _queue_status(store):
         )]
 
 
-def run_queue(client, store, *, window_bounds, per_page, max_pages, scheduled=False,
+def run_queue(client, store, **options):
+    """Run acquisition under the caller's lock, then drain provider-free work."""
+    from .match_work import after_acquisition
+
+    try:
+        report = _run_acquisition(client, store, **options)
+    finally:
+        local = after_acquisition(store)
+    return {**report, **local}
+
+
+def _run_acquisition(client, store, *, window_bounds, per_page, max_pages, scheduled=False,
               max_requests=DEFAULT_ATTEMPTS, reconcile=False, selection=None):
     """Run under a caller-held writer lock. A missing window means drain only."""
     budget = RequestBudget(max_requests)

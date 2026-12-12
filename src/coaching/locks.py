@@ -7,6 +7,9 @@ import os
 import stat
 from contextlib import contextmanager
 from pathlib import Path
+from threading import local
+
+_held = local()
 
 
 class ProcessLocked(RuntimeError):
@@ -33,9 +36,30 @@ def exclusive_lock(path: Path, *, dir_fd: int | None = None):
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise ProcessLocked("another coaching command is writing data") from exc
+        owned = getattr(_held, 'locks', {})
+        key = (info.st_dev, info.st_ino)
+        owned[key] = os.getpid()
+        _held.locks = owned
         try:
             yield
         finally:
+            del owned[key]
             fcntl.flock(fd, fcntl.LOCK_UN)
     finally:
         os.close(fd)
+
+
+@contextmanager
+def _join_writer_lock(dir_fd):
+    """Join only this thread's live, same-inode writer lock; otherwise acquire it."""
+    name = Path('.writer.lock')
+    try:
+        info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        info = None
+    owned = getattr(_held, 'locks', {})
+    if info is not None and owned.get((info.st_dev, info.st_ino)) == os.getpid():
+        yield
+    else:
+        with exclusive_lock(name, dir_fd=dir_fd):
+            yield

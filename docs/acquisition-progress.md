@@ -311,12 +311,68 @@ unsupported: database constraints do not authenticate tokens, reviewed values,
 or prior unlink membership. Receipt replay trusts the stored receipt as a record
 written by the service; it does not authenticate manually inserted rows.
 
+## Schema 12: matching after acquisition
+
+Manual and scheduled Strava and COROS sync/drain process committed matching work after
+acquisition. This local step can run even if discovery fails or provider access is in
+cooldown. It never confirms, links, or writes to a provider. It does not enable scheduling.
+
+- `coaching matches list` shows one published assessment per pair, with current, stale,
+  or withdrawn status, the decision (including prior rejection), and each source's
+  processing and evidence status. A previously assessed pair outside the current
+  bounded search is withdrawn, not an active suggestion. Explicit `matches assess`
+  writes history without replacing the worker's published result. `--source SOURCE_ID`
+  matches either member; `--before ASSESSMENT_ID`
+  pages backwards. `list --history` and `show ASSESSMENT_ID` still read immutable history.
+- `coaching matches work` shows durable processing status even for sources with no
+  suggestions; use `--after SOURCE_ID` to page. Neither command needs provider credentials.
+- `coaching matches reconcile --limit 8` explicitly discovers retained local sources
+  in bounded pages. Repeat while `reconcile.more` is true, then run `coaching matches
+  drain` until no local work remains. Reconciliation finds pre-schema-12 data and
+  rechecks completed inputs without replacing unfinished reservations or cursors.
+  Exhausted work stays terminal until its acquisition changes. No snapshot or FIT ID is
+  required. Migration itself does not enqueue or read raw data from every old source.
+
+Acquisition changes enqueue local work in the same SQLite transaction. Current detailed
+inputs are the coherent Strava head and the newest retained COROS acquisition after
+identity and byte verification; a rejected input does not cause an older FIT to be
+substituted. Blocked or unavailable Strava components invalidate matching without deleting
+last-good fetches. Unsupported compressed FIT timestamps fail closed and are shown in
+work status. A comparison using summary fallback remains provisional. Rejection is
+bound to matching fingerprints, not fetch IDs or rules versions; new immutable provenance
+for an identical refresh does not reopen a rejection.
+
+Acquisition, normalization, and canonical link changes advance a persisted search
+revision. This conservatively makes published results stale immediately, including
+pairs not returned by a capped search. Work resumes in bounded steps for previously
+tracked sources. A partial pass keeps its cursor and original revision; if the
+pool changes before it finishes, its results stay stale and a follow-up pass is
+queued. Pending sources, partial passes, and stale completed sources each get a
+turn even when new work keeps arriving. Results also stay stale while pending
+evidence could still add competitors. An unrelated change can therefore temporarily
+make otherwise unchanged pairs stale. Reconciliation keeps the committed evidence
+selection until recheck finishes and does not advance the revision for an unchanged
+failure. Changes to legacy COROS FIT markers invalidate the pool immediately and
+are checked lazily as tracked COROS sources are revisited.
+
+Scheduled runs use one local drain after both provider callbacks, even when no
+provider is due or enabled. Its report is separate from provider retries and cooldowns.
+A local drain admits 8 source steps by default (maximum 20), with a three-second monotonic
+admission window checked between steps, not a hard deadline on an in-progress parse or
+transaction. Each step uses the existing byte, sample, FIT-frame and index-hit caps;
+it considers up to 16 search candidates and 8 already-known pairs, with a persisted
+cursor for further known pairs, including those no longer in the start window. Discovery
+cap overflow remains visible as incomplete search; it is not an exhaustive candidate scan.
+Interrupted reservations are reclaimed under the shared writer lock, with up to three
+consecutive interrupted attempts per step. Work rotates among sources instead of letting
+one large or bad source block the rest. Locally damaged files that did not change through
+an acquisition transaction can be rechecked with explicit reconciliation.
+
 ## Schema 10: bounded local match suggestions
 
 `coaching matches assess SOURCE_ID` explicitly records cross-provider assessments for one
-local source. `coaching matches list` and `coaching matches show ASSESSMENT_ID` read
-historical results, not a live queue of current suggestions. Use `list --source SOURCE_ID`
-for assessments initiated from that source, and `--before ASSESSMENT_ID` to page backwards.
+local source. Use `matches list --history --source SOURCE_ID` for historical assessments
+initiated from that source, and `--before ASSESSMENT_ID` to page backwards.
 `coaching evidence buildlocal SOURCE_ID --strava-snapshot SNAPSHOT_ID` or
 `--coros-fit-acquisition ACQUISITION_ID` normalizes one explicitly selected retained input.
 Assessment, list, show, and evidence build don't fetch, link, merge, reject, or load

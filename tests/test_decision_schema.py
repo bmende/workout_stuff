@@ -143,7 +143,9 @@ def test_legacy_negative_assessment_cannot_be_reviewed_or_written(tmp_path, monk
         with pytest.raises(MatchError, match="Invalid stored assessment source IDs"):
             read()
     args = ["--data-dir", str(tmp_path), "matches"]
-    for command in (["show", str(ident)], ["list"], ["confirm", str(ident)]):
+    assert main([*args, 'list']) == 0  # Unpublished legacy rows aren't current suggestions.
+    capsys.readouterr()
+    for command in (["show", str(ident)], ["list", "--history"], ["confirm", str(ident)]):
         assert main([*args, *command]) == 1
         capture = capsys.readouterr()
         assert not capture.out and str(negative) not in capture.err

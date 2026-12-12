@@ -6,6 +6,7 @@ from . import match_service as matching
 from .live_fit import _namespace
 from .match_decisions import decision_status
 from .match_service import _SPORTS, _SUBTYPES, MAX_LIST, MatchError, _id, _object
+from .match_work_schema import generation
 
 _RESIDUALS = ("utc_start_s", "utc_end_s", "elapsed_s", "timer_or_moving_s", "total_distance_m")
 _SERIES = ("distance_progression", "heart_rate")
@@ -115,3 +116,63 @@ def listing(store, *, limit=20, before=None, source=None):
         return dict(assessments=[dict(**_view(row), decision=decision_status(db, row, cache))
                                  for row in rows[:limit]],
                     next_before=rows[limit - 1]["id"] if len(rows) > limit else None)
+
+
+def current_listing(store, *, limit=20, before=None, source=None):
+    if (type(limit) is not int or not 1 <= limit <= MAX_LIST
+            or any(n is not None and not _id(n) for n in (before, source))):
+        raise MatchError('Invalid assessment list bounds')
+    with _namespace(store, store.path.parent) as namespace, namespace.connection() as db:
+        db.execute('BEGIN')
+        if not matching.enabled(db):
+            return {'assessments': [], 'next_before': None, 'status': 'migration_required'}
+        predicates, args = [], []
+        if before is not None:
+            predicates.append('p.assessment_id<?')
+            args.append(before)
+        if source is not None:
+            predicates.append('(p.pair_low=? OR p.pair_high=?)')
+            args.extend((source, source))
+        clause = 'WHERE ' + ' AND '.join(predicates) if predicates else ''
+        revision = generation(db)
+        pending = db.execute("SELECT 1 FROM match_work WHERE evidence_state='pending' "
+                             "AND state<>'exhausted' LIMIT 1").fetchone() is not None
+        rows = db.execute(f'''SELECT {_COLUMNS},p.generation,p.active FROM match_current_pairs p
+                            JOIN match_assessments a ON a.id=p.assessment_id {clause}
+                            ORDER BY p.assessment_id DESC LIMIT ?''', (*args, limit + 1)).fetchall()
+        cache = {}
+        items = []
+        for row in rows[:limit]:
+            decision = decision_status(db, row, cache)
+            evidence = []
+            current = (not pending and row['rules_version'] == matching.RULES_VERSION
+                       and row['generation'] == revision)
+            links = []
+            for side in ('source', 'candidate'):
+                local_id = row[f'{side}_id']
+                link, item = cache[local_id]
+                links.append(link)
+                work = db.execute('SELECT state,evidence_state,reason FROM match_work '
+                                  'WHERE source_id=?', (local_id,)).fetchone()
+                state, reason, processing_reason = work if work else ('untracked', None, None)
+                current &= item.refs() == (row[f'{side}_normalized_id'], row[f'{side}_summary_id'],
+                                           row[f'{side}_fingerprint'])
+                if state not in ('complete', 'untracked'):
+                    current = False
+                evidence.append(dict(source_id=local_id, processing=state,
+                                     status=reason or ('detailed' if item.normalized else
+                                                       'no_current_input'),
+                                     processing_reason=processing_reason))
+            current &= _object(row['payload']).get('canonical_ids') == links
+            view = _view(row)
+            active = bool(row['active'])
+            view['historical'] = not (current and active)
+            if (not current or not active) and decision['status'] in (
+                'undecided', 'reopened_evidence_changed',
+            ):
+                decision['status'] = 'reassessment_required' if not current else 'withdrawn'
+            status = ('current' if active else 'withdrawn') if current else 'stale'
+            items.append(dict(**view, decision=decision, evidence=evidence,
+                              assessment_status=status))
+        return dict(assessments=items,
+                    next_before=rows[limit - 1]['id'] if len(rows) > limit else None)

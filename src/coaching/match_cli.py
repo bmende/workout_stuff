@@ -8,8 +8,9 @@ from sqlite3 import Error as SQLiteError
 from .config import Settings
 from .evidence_service import build_evidence
 from .match_decisions import review, valid_token
-from .match_output import listing, show
+from .match_output import current_listing, listing, show
 from .match_service import MAX_CANDIDATES, MatchError, _id, assess
+from .match_work import DEFAULT_SOURCES, drain_matching, work_status
 from .storage import Store
 
 
@@ -34,7 +35,14 @@ def add_arguments(sub):
     matches = sub.add_parser("matches", help="assess or review local match suggestions")
     matches.error = _LocalParser.error.__get__(matches)
     actions = matches.add_subparsers(dest="match_action", required=True, parser_class=_LocalParser)
-    listing_parser = actions.add_parser("list", help="list immutable historical assessments")
+    listing_parser = actions.add_parser('list', help='list current pair assessments')
+    listing_parser.add_argument('--history', action='store_true', help='list immutable history')
+    for name in ('drain', 'reconcile'):
+        local = actions.add_parser(name, help='process retained evidence without provider access')
+        local.add_argument('--limit', type=_local_id, default=DEFAULT_SOURCES)
+    work = actions.add_parser('work', help='show local matching processing status')
+    work.add_argument('--limit', type=_local_id, default=DEFAULT_SOURCES)
+    work.add_argument('--after', type=_local_id, default=0)
     listing_parser.add_argument("--limit", type=_local_id, default=20)
     listing_parser.add_argument("--before", type=_local_id, metavar="ASSESSMENT_ID")
     listing_parser.add_argument("--source", type=_local_id, metavar="SOURCE_ID")
@@ -74,16 +82,21 @@ def run(args):
         store = Store(args.data_dir.expanduser() / settings.database_path.name
                       if args.data_dir else settings.database_path)
         if args.command == "evidence":
-            store.migrate()
             result = build_evidence(store, args.source, strava_snapshot_id=args.strava_snapshot,
-                                    coros_fit_acquisition_id=args.coros_fit_acquisition)
+                                    coros_fit_acquisition_id=args.coros_fit_acquisition,
+                                    migrate=True)
             output = dict(id=result.id, source_id=result.source_id,
                           rules_version=result.rules_version)
         elif args.match_action == "assess":
-            store.migrate()
-            output = assess(store, args.source, limit=args.limit)
-        elif args.match_action == "list":
-            output = listing(store, limit=args.limit, before=args.before, source=args.source)
+            output = assess(store, args.source, limit=args.limit, migrate=True)
+        elif args.match_action in ('drain', 'reconcile'):
+            output = drain_matching(store, limit=args.limit, migrate=True,
+                                    reconcile=args.match_action == 'reconcile')
+        elif args.match_action == 'work':
+            output = work_status(store, limit=args.limit, after=args.after)
+        elif args.match_action == 'list':
+            reader = listing if args.history else current_listing
+            output = reader(store, limit=args.limit, before=args.before, source=args.source)
         elif args.match_action == "show":
             output = show(store, args.id)
         else:

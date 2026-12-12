@@ -5,7 +5,8 @@ from dataclasses import dataclass
 from hashlib import sha256
 
 from .acquisition_storage import json_text
-from .live_fit import _namespace
+from .live_fit import _migrated_namespace
+from .match_heads import enabled, head
 from .match_rules import MAX_DURATION, MAX_POINTS, RULES_VERSION, WINDOW_SECONDS, compare
 from .match_schema import NORMALIZED_START as _NORMALIZED
 from .match_schema import SUMMARY_ROLE, SUMMARY_START
@@ -125,17 +126,22 @@ def _detail(row, provider):
 
 
 def _input(db, source, provider):
-    # Never use a historical Strava snapshot after its coherent head has changed.
-    restriction = ("strava_snapshot_id=(SELECT id FROM strava_current_coherent_snapshots "
-                   "WHERE source_id=?)" if provider == "strava" else
-                   "coros_fit_acquisition_id=(SELECT id FROM live_fit_acquisitions "
-                   "WHERE source_record_id=? ORDER BY id DESC LIMIT 1)")
+    schema12 = enabled(db)
+    ref, reason = head(db, source, provider, schema12=schema12)
+    if reason is not None:
+        ref = None
+    restriction = 'strava_snapshot_id' if provider == 'strava' else 'coros_fit_acquisition_id'
+    if schema12 and ref is not None:
+        work = db.execute('SELECT input_id,evidence_state FROM match_work WHERE source_id=?',
+                          (source,)).fetchone()
+        if work is not None and work[0] == ref and work[1] not in ('pending', 'detailed'):
+            ref = None
     row = db.execute(
         f"""SELECT id, rules_version, matching_fingerprint,
                    CASE WHEN length(CAST(evidence_json AS BLOB)) <= ? THEN evidence_json END payload
-            FROM normalized_evidence_versions WHERE source_id=? AND {restriction}
+            FROM normalized_evidence_versions WHERE source_id=? AND {restriction}=?
             ORDER BY id DESC LIMIT 1""",
-        (MAX_EVIDENCE_BYTES, source, source),
+        (MAX_EVIDENCE_BYTES, source, ref),
     ).fetchone()
     if row is not None and (detail := _detail(row, provider)) is not None:
         return detail
@@ -255,59 +261,75 @@ def _save(db, source, candidate, a, b, result):
     ).fetchone()[0]
 
 
-def assess(store, source, *, limit=MAX_CANDIDATES):
+def assess(store, source, *, limit=MAX_CANDIDATES, migrate=False):
     if not _id(source) or type(limit) is not int or not 1 <= limit <= MAX_CANDIDATES:
         raise MatchError("Invalid local source ID or candidate limit")
-    with _namespace(store, store.path.parent, lock=True) as namespace, namespace.connection() as db:
+    with _migrated_namespace(store, migrate=migrate) as namespace, namespace.connection() as db:
         db.execute("BEGIN IMMEDIATE")
-        record = _source(db, source)
-        if record is None or record[0] not in _PROVIDERS:
-            raise MatchError("Supported local source not found")
-        provider, link = record
-        a = _input(db, source, provider)
-        candidates, capped = _pool(db, source, provider, a.data["start"], link, limit)
-        assessed = []
-        incomplete = a.data["start"] is None
-        for candidate in candidates:
-            other, other_link = _source(db, candidate)
-            b = _input(db, candidate, other)
-            links = (link, other_link)
-            result = compare(a.data, b.data, links)
-            result.update(canonical_ids=links, candidate_limit=limit, start_window_s=WINDOW_SECONDS,
-                          sports=[a.data["sport"], b.data["sport"]],
-                          subtypes=[a.data["subtype"], b.data["subtype"]])
-            for prefix, item in (("source", a), ("candidate", b)):
-                result["limitations"].extend(f"{prefix}_{code}" for code in item.limitations)
-            if result["eligibility"] == "eligible" and not result["plausible"]:
-                incomplete = True
-            if "normalized_evidence_unusable" in b.limitations or (
-                result["residuals"]["utc_start_s"] is not None
-                and abs(result["residuals"]["utc_start_s"]) > WINDOW_SECONDS
-            ):
-                # A stale index hit or unusable normalized input isn't proof about competitors.
-                incomplete = True
-            assessed.append((candidate, b, result))
-        plausible = sum(result["plausible"] for _, _, result in assessed)
-        output = []
-        for candidate, b, result in assessed:
-            reverse_unknown = False
-            if result["plausible"] and plausible == 1 and not capped and not incomplete:
-                reverse, overflow = _pool(db, candidate, _PROVIDERS[provider], b.data["start"],
-                                          result["canonical_ids"][1], limit)
-                reverse_unknown = overflow or any(other != source for other in reverse)
-            ambiguity = ("multiple_plausible" if plausible > 1 else
-                         "not_fully_assessed" if capped or incomplete or reverse_unknown else
-                         "none_detected")
-            result.update(ambiguity=ambiguity, plausible_count=plausible,
-                          candidate_cap_reached=capped, unassessed_competitors=(
-                              capped or incomplete or reverse_unknown))
-            if ambiguity != "none_detected" and result["confidence"] == "high":
-                result["confidence"] = "medium"
-            assessment_id = _save(db, source, candidate, a, b, result)
-            output.append(dict(id=assessment_id, candidate_id=candidate,
-                               confidence=result["confidence"], eligibility=result["eligibility"],
-                               ambiguity=ambiguity))
-        return dict(source_id=source, rules_version=RULES_VERSION, candidate_limit=limit,
-                    start_window_s=WINDOW_SECONDS, candidate_cap_reached=capped,
-                    missing_search_anchor=a.data["start"] is None, plausible_count=plausible,
-                    assessments=output)
+        return _assess(db, source, limit=limit)
+
+
+def _assess(db, source, *, limit=MAX_CANDIDATES, known=(), publish_generation=None):
+    # Known pairs have a separate paging budget: an old distant match must not
+    # displace a new candidate or reduce its confidence merely by being distant.
+    record = _source(db, source)
+    if record is None or record[0] not in _PROVIDERS:
+        raise MatchError("Supported local source not found")
+    provider, link = record
+    a = _input(db, source, provider)
+    candidates, capped = _pool(db, source, provider, a.data['start'], link, limit)
+    assessed = []
+    incomplete = a.data['start'] is None
+    for candidate in dict.fromkeys([*candidates, *known]):
+        other, other_link = _source(db, candidate)
+        b = _input(db, candidate, other)
+        links = (link, other_link)
+        result = compare(a.data, b.data, links)
+        result.update(canonical_ids=links, candidate_limit=limit, start_window_s=WINDOW_SECONDS,
+                      sports=[a.data['sport'], b.data['sport']],
+                      subtypes=[a.data['subtype'], b.data['subtype']])
+        for prefix, item in (('source', a), ('candidate', b)):
+            result['limitations'].extend(f'{prefix}_{code}' for code in item.limitations)
+        if candidate in candidates and (
+            (result['eligibility'] == 'eligible' and not result['plausible'])
+            or 'normalized_evidence_unusable' in b.limitations
+            or (result['residuals']['utc_start_s'] is not None
+                and abs(result['residuals']['utc_start_s']) > WINDOW_SECONDS)
+        ):
+            incomplete = True
+        assessed.append((candidate, b, result))
+    plausible = sum(r['plausible'] for c, _, r in assessed if c in candidates)
+    output = []
+    for candidate, b, result in assessed:
+        # The published queue is conservative across both directions of a bounded
+        # search, including nearby candidates whose metadata makes them implausible.
+        unknown = (candidate not in candidates or capped or incomplete
+                   or (publish_generation is not None and len(candidates) > 1))
+        if result['plausible'] and plausible == 1 and not unknown:
+            reverse, overflow = _pool(db, candidate, _PROVIDERS[provider], b.data['start'],
+                                      result['canonical_ids'][1], limit)
+            unknown = overflow or any(other != source for other in reverse)
+        ambiguity = ('multiple_plausible' if plausible > 1 else
+                     'not_fully_assessed' if unknown else 'none_detected')
+        result.update(ambiguity=ambiguity, plausible_count=plausible,
+                      candidate_cap_reached=capped, unassessed_competitors=unknown)
+        if ambiguity != 'none_detected' and result['confidence'] == 'high':
+            result['confidence'] = 'medium'
+        assessment_id = _save(db, source, candidate, a, b, result)
+        if publish_generation is not None:
+            db.execute('''INSERT INTO match_current_pairs VALUES (?,?,?,?,?)
+                          ON CONFLICT(pair_low,pair_high) DO UPDATE SET
+                            assessment_id=excluded.assessment_id,
+                            generation=excluded.generation, active=excluded.active
+                          WHERE match_current_pairs.generation<excluded.generation
+                             OR (match_current_pairs.generation=excluded.generation
+                                 AND (excluded.active OR NOT match_current_pairs.active))''',
+                       (*sorted((source, candidate)), assessment_id, publish_generation,
+                        int(candidate in candidates)))
+        output.append(dict(id=assessment_id, candidate_id=candidate,
+                           confidence=result['confidence'], eligibility=result['eligibility'],
+                           ambiguity=ambiguity))
+    return dict(source_id=source, rules_version=RULES_VERSION, candidate_limit=limit,
+                start_window_s=WINDOW_SECONDS, candidate_cap_reached=capped,
+                missing_search_anchor=a.data['start'] is None, plausible_count=plausible,
+                assessments=output)

@@ -89,6 +89,8 @@ class Scheduler:
                     rows = db.execute(
                         "SELECT * FROM sync_attempts WHERE enabled=1 ORDER BY provider"
                     ).fetchall()
+                from .match_work import defer_callback_matching, sync_matching
+
                 for row in rows:
                     provider = row["provider"]
                     if any(
@@ -108,7 +110,8 @@ class Scheduler:
                         )
                     encoded = report = None
                     try:
-                        checkpoint = jobs[provider]()
+                        with defer_callback_matching(self.store):
+                            checkpoint = jobs[provider]()
                         if checkpoint is not None and not isinstance(checkpoint, dict):
                             raise TypeError("sync checkpoint must be a dictionary")
                         encoded = (
@@ -166,6 +169,12 @@ class Scheduler:
                         outcome[provider] = "failed"
                     if include_reports and report is not None:
                         outcome[provider] = {"outcome": outcome[provider], "report": report}
+                local = sync_matching(self.store)
+                if include_reports and (local.get('admitted') or local.get('more')
+                                        or local.get('stop')):
+                    outcome['matching'] = local
         except ProcessLocked:
-            return {"sync": "locked"}
+            return {'sync': 'locked', 'matching': {'stop': 'locked'}} if include_reports else {
+                'sync': 'locked',
+            }
         return outcome

@@ -132,6 +132,9 @@ def sync_coros(commands, *, start=None, end=None, limit=20, sport_type_codes=Non
             result['provider_failure'] = coverage['state'] in ('error', 'blocked') or bool(
                 stop and stop[0] != 'budget'
             )
-            return result
         finally:
+            from .match_work import after_acquisition
+
             commands.writer_locked = prior
+            local = after_acquisition(commands.store)
+        return {**result, **local}
