@@ -278,11 +278,33 @@ payloads. A successful invocation does not imply all selected work completed.
 
 Strava query output may contain private health/location data; do not share it
 publicly. See [acquisition progress](docs/acquisition-progress.md) for bounds and
-remaining limitations. After an interrupted COROS FIT import, an operator can call
-`coaching.live_fit.recover_fit_intents(store)` on a migrated local store. This
-bounded Python API makes no provider requests and never associates files without
-committed delivery evidence. See the [recovery protocol](docs/acquisition-and-matching-plan.md#schema-5-explicit-bounded-coros-fit-crash-recovery)
-for pagination, retry behavior, and storage assumptions.
+remaining limitations.
+
+COROS operator commands (use local IDs from `coaching sources list`, not COROS IDs):
+
+```bash
+coaching coros refresh SOURCE_ID [SOURCE_ID ...]
+coaching coros refresh-status SOURCE_ID [SOURCE_ID ...]
+coaching coros reset SOURCE_ID [SOURCE_ID ...]
+coaching coros reconcile --start YYYY-MM-DD --end YYYY-MM-DD --limit 20
+coaching coros recover-fit --limit 5 --cursor 0
+coaching coros verify-legacy-fit --limit 5 --cursor 0
+coaching coros fit-orphans --limit 5
+```
+
+Refresh explicitly requests fresh FIT delivery for completed jobs; results are
+separate from the job and a failure preserves last-good data. Reset only requeues
+selected blocked or exhausted jobs and does not authenticate or fetch. Reconcile
+re-observes one history window; it does not reset attempts or certify completeness.
+
+Recovery and legacy verification are independent offline actions. Follow each
+page's `next_cursor` until it is `null`; retry from zero to recheck unresolved
+items. Run recovery before refreshing summary history. `fit-orphans` lists
+unregistered FIT-shaped entries without parsing, linking, registering, or deleting
+files. It requires a checkpointed database and refuses nonempty SQLite journals.
+Resume with its opaque `--cursor`, or restart if the directory changes.
+See the [recovery protocol](docs/acquisition-and-matching-plan.md#schema-5-explicit-bounded-coros-fit-crash-recovery)
+for storage assumptions.
 
 The service modules implement provider authorization state validation, atomic
 rotating-token storage, read-only Strava API access, COROS MCP schema discovery,

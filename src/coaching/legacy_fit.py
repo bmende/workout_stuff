@@ -366,7 +366,7 @@ def _verify_one(namespace: _Namespace, state_id: int) -> LegacyFitOutcome:
 
 
 def verify_legacy_coros_fit_associations(
-    store: Store, *, limit: int = 5, cursor: int = 0,
+    store: Store, *, limit: int = 5, cursor: int = 0, migrate: bool = False,
 ) -> LegacyFitPage:
     """Verify one page of an already migrated Store using its data directory writer lock.
 
@@ -396,6 +396,10 @@ def verify_legacy_coros_fit_associations(
                     "legacy FIT database is unavailable or unsafe",
                 ) from None
             namespace = _Namespace(store, data_fd, db_fd)
+            if migrate:
+                namespace.check()
+                store.migrate()
+                namespace.check()
             with namespace.connection() as db:
                 if db.execute(
                     "SELECT 1 FROM schema_migrations WHERE version=3",

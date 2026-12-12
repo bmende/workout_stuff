@@ -238,7 +238,7 @@ def test_schema_12_migration_is_additive_without_unbounded_seeding(tmp_path, mon
     store.migrate()
     with store.connection() as db:
         assert db.execute('SELECT count(*) FROM match_work').fetchone()[0] == 0
-        assert db.execute('SELECT max(version) FROM schema_migrations').fetchone()[0] == 12
+        assert db.execute('SELECT max(version) FROM schema_migrations').fetchone()[0] == 13
     assert drain_matching(store, limit=1, reconcile=True)['processed'] == 1
     with store.connection() as db:
         row = db.execute('SELECT source_id,state,evidence_state FROM match_work').fetchone()
@@ -357,7 +357,7 @@ def test_matching_cli_cannot_migrate_under_contention(tmp_path, monkeypatch, cap
         worker.result()
     assert main(args) == 0
     with store.connection() as db:
-        assert db.execute('SELECT max(version) FROM schema_migrations').fetchone()[0] == 12
+        assert db.execute('SELECT max(version) FROM schema_migrations').fetchone()[0] == 13
 
 
 def test_schema11_terminal_streams_stay_invalid_after_reset(local, monkeypatch):

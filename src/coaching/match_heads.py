@@ -1,5 +1,6 @@
 """Select current evidence without silently substituting an older acquisition."""
 
+from .coros_maintenance_schema import has_current_fit
 from .live_fit import _Unresolved, checked_source
 
 
@@ -12,10 +13,17 @@ def head(db, source, provider, *, schema12):
         view = 'match_strava_head' if schema12 else 'strava_current_coherent_snapshots'
         row = db.execute(f'SELECT id FROM {view} WHERE source_id=?', (source,)).fetchone()
         return (row[0], None) if row else (None, 'no_current_input')
-    row = db.execute(
-        """SELECT id,label_id,sport_type FROM live_fit_acquisitions
-           WHERE source_record_id=? ORDER BY id DESC LIMIT 1""", (source,),
-    ).fetchone()
+    if has_current_fit(db):
+        row = db.execute(
+            '''SELECT a.id,a.label_id,a.sport_type FROM live_fit_current h
+               JOIN live_fit_acquisitions a ON a.source_record_id=h.source_id AND a.sha256=h.sha256
+               WHERE h.source_id=?''', (source,),
+        ).fetchone()
+    else:
+        row = db.execute(
+            '''SELECT id,label_id,sport_type FROM live_fit_acquisitions
+               WHERE source_record_id=? ORDER BY id DESC LIMIT 1''', (source,),
+        ).fetchone()
     if row is None:
         return None, 'no_current_input'
     if schema12:

@@ -54,6 +54,8 @@ def coro(store, tag, *, different=False, subtype="road", malformed=False):
                    (source, source, digest, label, START, digest))
         db.execute("INSERT INTO live_fit_source_file_relations VALUES (?, ?, ?)",
                    (source, digest, source))
+        if db.execute('SELECT 1 FROM schema_migrations WHERE version=13').fetchone():
+            db.execute('INSERT INTO live_fit_current VALUES (?, ?, NULL)', (source, digest))
         if malformed:
             evidence["matching"]["hr_series_bpm"] = [SECRET]
         _save(db, source, "coros_fit_acquisition_id", source, "fixture", evidence, {})

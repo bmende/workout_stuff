@@ -144,7 +144,10 @@ earlier intents may already have committed. A new retrieval can reuse verified
 bytes, but never replaces an existing digest entry. Original metadata, acquisition,
 source-file relation and intent completion commit atomically; no canonical link is
 created. Bytes without a valid intent are never associated, registered, or deleted
-by recovery. A separate bounded read-only orphan inventory API remains pending.
+by recovery. `coaching coros recover-fit` and `coaching coros verify-legacy-fit`
+expose these separate offline operations; any migration runs after acquiring the
+writer lock. `coaching coros fit-orphans` is a bounded, read-only inventory of
+unregistered FIT-shaped file entries, not verification or a recovery input.
 
 The writer uses SQLite WAL with `synchronous=FULL` for both commits, syncs response
 storage before intent commit, and syncs the FIT and containing directory before

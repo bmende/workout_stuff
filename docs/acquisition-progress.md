@@ -203,6 +203,52 @@ from its saved window start; a backward wall clock fails closed. This is not a
 claim about the provider's own quota. No unverified FIT absence or detail schema
 is inferred.
 
+### Explicit COROS maintenance (schema 13)
+
+`coros refresh` accepts 1–20 distinct local IDs for completed FIT jobs, validates
+all before starting, and makes at most ten direct FIT attempts per invocation.
+It shares the normal FIT quota, transport caps, cooldown, and verified writer.
+Each selection has its own retained refresh record; `coros refresh-status` shows
+its latest state (`pending`, `requested`, `deferred`, `failed`, or `completed`).
+Deferred and interrupted requests are not automatically retried. If a committed
+intent has recoverable bytes, `coros recover-fit` can finish that refresh. A failed
+refresh leaves the normal job, prior bytes, and evidence unchanged. Identical
+bytes reuse the original acquisition; new bytes create a new immutable version.
+The newest successful intent selects the current FIT, even when it returns to an
+older acquisition. Recovering an older intent retains its history without displacing
+a newer success. Selection and matching invalidation commit together; receiving
+the already-current bytes advances intent order but does not invalidate matching.
+
+`coros reset` atomically requeues 1–20 distinct eligible `blocked` or `exhausted`
+jobs offline. `coros reconcile` explicitly repeats one supported history window
+without draining or resetting FIT jobs. Neither ordinary rediscovery nor
+reconciliation renews attempt budgets. History still has no established paging
+or exhaustive absence semantics: a capped result is `possibly_truncated` and a
+short result is `unknown`. Conditional COROS detail mapping remains unverified.
+
+Recovery and legacy verification are separate, offline commands with 1–20 rows
+per page, using an existing private database. Migration runs under their writer
+lock. `coros fit-orphans` requires schema 13 and SQLite deserialize support. Under
+the cooperative writer lock (which may create `.writer.lock`), it copies at most
+128 MiB from the pinned database descriptor into SQLite memory. It never opens
+SQLite on the database path, checkpoints data, or creates SQLite sidecars. It
+refuses nonempty WAL or rollback journals and unsafe sidecars. Close other users
+of the store and use checkpointed storage; do not delete journal files to bypass
+the check. Detected database changes during the call discard the page. This is
+not a guarantee against writers bypassing the cooperative lock.
+
+Each call inspects at most 128 new entries in the first 4,096 directory entries.
+`visited_entries` counts all entries returned by iteration, including cursor
+replay and one lookahead; its per-call maximum is 4,097. This is not a total
+walk budget: a full 32-page scan with no early result limits can visit 67,616
+entries in aggregate, and result-limited walks can replay more. A directory-entry
+change invalidates the cursor, but child metadata and database reference changes
+between pages do not. Use stable storage for a useful inventory. Only owner-private,
+regular, size-bounded entries with exact digest-shaped FIT names are candidates.
+An intent filename match is not evidence that the file contains those bytes or
+belongs to any activity. No content is verified and no files or records are
+associated, registered, or deleted.
+
 ## Remaining work and known limitations
 
 - `coaching coros fetch-fit LABEL_ID --sport-type SPORT_TYPE` requests one known activity using direct delivery;

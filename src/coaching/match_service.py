@@ -127,6 +127,8 @@ def _detail(row, provider):
 
 def _input(db, source, provider):
     schema12 = enabled(db)
+    # COROS can select a previously retained acquisition after a successful refresh.
+    # Look up normalized evidence by that selection, not by acquisition recency.
     ref, reason = head(db, source, provider, schema12=schema12)
     if reason is not None:
         ref = None

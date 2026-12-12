@@ -12,6 +12,7 @@ from datetime import datetime
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
+from .coros_maintenance_schema import has_current_fit
 from .downloads import DownloadError, _DownloadReceipt, _validate_fit
 from .fit import MAX_FIT_BYTES
 from .legacy_fit import (
@@ -134,13 +135,17 @@ def verified_completion(commands, pair):
             source_id = checked_source(db, pair)
         except _Unresolved:
             return False
+        current = has_current_fit(db)
+        selection = ('AND EXISTS (SELECT 1 FROM live_fit_current h '
+                     'WHERE h.source_id=r.source_record_id AND h.sha256=r.sha256)' if current
+                     else '')
         rows = db.execute(
-            """SELECT r.sha256, f.source, f.relative_path, f.bytes
+            f"""SELECT r.sha256, f.source, f.relative_path, f.bytes
                FROM live_fit_source_file_relations r
                JOIN live_fit_acquisitions a ON (a.source_record_id,a.sha256,a.id)=
                                                 (r.source_record_id,r.sha256,r.acquisition_id)
                JOIN original_files f ON f.sha256=r.sha256
-               WHERE r.source_record_id=? AND a.label_id=? AND a.sport_type=?
+               WHERE r.source_record_id=? AND a.label_id=? AND a.sport_type=? {selection}
                ORDER BY a.id DESC LIMIT 20""",
             (source_id, pair["labelId"], str(pair["sportType"])),
         )
@@ -203,6 +208,12 @@ def _complete(namespace, pair, intent, fit_pin, response_pin, *, job_clock=None)
             raise LiveFitError("COROS FIT intent changed")
         if checked_source(db, pair, snapshot=True) != (source_id, intent["source_snapshot"]):
             raise _Unresolved("source_identity_changed")
+        refresh_id = intent['refresh_id'] if 'refresh_id' in intent.keys() else None
+        if refresh_id is not None and not db.execute(
+            'SELECT 1 FROM coros_fit_refreshes WHERE id=? AND source_id=? AND intent_id=?',
+            (refresh_id, source_id, intent['id']),
+        ).fetchone():
+            raise _Unresolved('invalid_refresh_binding')
         original = db.execute(
             "SELECT source, relative_path, bytes FROM original_files WHERE sha256=?",
             (digest,),
@@ -266,7 +277,13 @@ def _complete(namespace, pair, intent, fit_pin, response_pin, *, job_clock=None)
             (intent["id"], *key),
         )
         job_time = job_clock() if job_clock is not None else datetime.fromisoformat(now).timestamp()
-        _mark_job_complete(db, source_id, pair, job_time)
+        if refresh_id is None:
+            _mark_job_complete(db, source_id, pair, job_time)
+        else:
+            db.execute(
+                """UPDATE coros_fit_refreshes SET state='completed', reason=NULL, updated_at=?
+                   WHERE id=?""", (job_time, refresh_id),
+            )
         _checkpoint("during_completion")
         fit_pin.check()
         response_pin.check()
@@ -406,7 +423,8 @@ def _mark_job_complete(db, source_id, pair, now):
     )
 
 
-def commit_live_fit(namespace, pair, source, *, tool, provenance, retrieve, job_clock=None):
+def commit_live_fit(namespace, pair, source, *, tool, provenance, retrieve, job_clock=None,
+                    refresh_id=None):
     """Prove delivery, commit intent on an owned connection, then promote and complete."""
     from .coros_fit import _embedded, _response
 
@@ -446,12 +464,15 @@ def commit_live_fit(namespace, pair, source, *, tool, provenance, retrieve, job_
             db.execute("BEGIN IMMEDIATE")
             if checked_source(db, pair, snapshot=True) != source:
                 raise _Unresolved("source_identity_changed")
+            refresh_columns = ', refresh_id' if refresh_id is not None else ''
+            refresh_values = ', ?' if refresh_id is not None else ''
             intent_id = db.execute(
-                """INSERT INTO live_fit_intents
+                f"""INSERT INTO live_fit_intents
                    (source_record_id, provider, label_id, sport_type, source_snapshot,
                     sha256, bytes, parser_version, acquired_at, tool, delivery_proof,
-                    response_sha256, response_path, request_sha256, url_sha256, final_url_sha256)
-                   VALUES (?, 'coros', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    response_sha256, response_path, request_sha256, url_sha256, final_url_sha256
+                    {refresh_columns})
+                   VALUES (?, 'coros', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?{refresh_values})""",
                 (
                     source[0],
                     pair["labelId"],
@@ -468,6 +489,7 @@ def commit_live_fit(namespace, pair, source, *, tool, provenance, retrieve, job_
                     request_digest,
                     url_digest,
                     final_url_digest,
+                    *((refresh_id,) if refresh_id is not None else ()),
                 ),
             ).lastrowid
             intent = _intent(db, intent_id)
@@ -567,13 +589,16 @@ def _recover_one(namespace, raw, intent_id):
         return FitRecoveryOutcome(intent_id, "unresolved", str(exc))
 
 
-def recover_fit_intents(store, *, limit=5, cursor=0) -> FitRecoveryPage:
-    """Explicit offline recovery for a migrated Store. Do not hold its writer lock."""
+def recover_fit_intents(store, *, limit=5, cursor=0, migrate=False) -> FitRecoveryPage:
+    """Explicit offline recovery. Migration, if requested, runs under the same lock."""
     if type(limit) is not int or not 1 <= limit <= 20:
         raise ValueError("invalid FIT recovery limit")
     if type(cursor) is not int or not 0 <= cursor <= (1 << 63) - 1:
         raise ValueError("invalid FIT recovery cursor")
     with _namespace(store, store.path.parent, lock=True) as namespace, ExitStack() as files:
+        if migrate:
+            store.migrate()
+            namespace.check()
         with namespace.connection() as db:
             if db.execute("SELECT 1 FROM schema_migrations WHERE version=5").fetchone() is None:
                 raise LiveFitError("FIT recovery requires schema 5")

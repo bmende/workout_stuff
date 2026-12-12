@@ -193,6 +193,10 @@ def parser() -> argparse.ArgumentParser:
                 child.add_argument("label_id", help="activity ID returned by COROS history")
                 child.add_argument("--sport-type", type=int, required=True)
                 child.set_defaults(explicit_coros_pair=True)
+        if provider == 'coros':
+            from .coros_maintenance_cli import add_arguments
+
+            add_arguments(children)
     sync_group = sub.add_parser("sync", help="control externally scheduled acquisition")
     sync_actions = sync_group.add_subparsers(dest="sync_action", required=True)
     for action in ("enable", "disable", "run-due"):
@@ -485,6 +489,10 @@ def main(argv: list[str] | None = None) -> int:
         if extras:
             command_parser.error("invalid local review arguments (see --help)")
         return run_match_command(args)
+    if args.command == 'coros-maintenance':
+        from .coros_maintenance_cli import run
+
+        return run(args, extras)
     if extras:
         command_parser.error(f"unrecognized arguments: {' '.join(extras)}")
     if args.command == "check-private-artifacts":

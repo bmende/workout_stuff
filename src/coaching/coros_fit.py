@@ -183,7 +183,7 @@ def fetch_selected_fit(commands, *, allowed_hosts=frozenset(), direct=True):
 
 
 def fetch_fit(commands, *, pair=None, source_id=None, on_admit=None,
-              allowed_hosts=frozenset(), direct=True, allow_request=True):
+              allowed_hosts=frozenset(), direct=True, allow_request=True, refresh_id=None):
     """Hold the writer lock across request, validation, and verified completion."""
     with _LOCK, commands._writer_lock():
         prior = commands.writer_locked
@@ -198,11 +198,18 @@ def fetch_fit(commands, *, pair=None, source_id=None, on_admit=None,
                         source = checked_source(db, pair, snapshot=True)
                         if source_id is not None and source[0] != source_id:
                             raise _Unresolved('source_identity_mismatch')
+                        if refresh_id is not None and not db.execute(
+                            """SELECT 1 FROM coros_fit_refreshes r JOIN coros_fit_jobs j
+                               ON r.source_id=j.source_id WHERE r.id=? AND r.source_id=?
+                               AND r.state='pending' AND j.state='completed'""",
+                            (refresh_id, source[0]),
+                        ).fetchone():
+                            raise CorosCommandError('explicit COROS FIT refresh is not pending')
                 except _Unresolved:
                     raise CorosFitBlocked(
                         'identity', 'COROS FIT source identity could not be verified',
                     ) from None
-                if verified_completion(commands, pair):
+                if refresh_id is None and verified_completion(commands, pair):
                     return {'source': pair, 'status': 'already_downloaded'}
                 if not allow_request:
                     return {'source': pair, 'status': 'attempt_limit'}
@@ -217,6 +224,7 @@ def fetch_fit(commands, *, pair=None, source_id=None, on_admit=None,
                         commands, value, allowed_hosts if not direct else frozenset(),
                     ),
                     job_clock=commands.clock,
+                    refresh_id=refresh_id,
                 )
             return {
                 "source": pair,

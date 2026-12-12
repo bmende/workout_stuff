@@ -239,7 +239,7 @@ def _build(db, namespace, files, source_id, ref_id, use_strava):
 
 def build_evidence(store, source_id, *, strava_snapshot_id=None, coros_fit_acquisition_id=None,
                    migrate=False):
-    """Build one exact local input; optionally migrate under the writer lock."""
+    """Build one exact local input, which may be historical; never select by recency."""
     use_strava = strava_snapshot_id is not None
     ref_id = strava_snapshot_id if use_strava else coros_fit_acquisition_id
     if (use_strava == (coros_fit_acquisition_id is not None)
