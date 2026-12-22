@@ -22,7 +22,17 @@ Normalized evidence tests are split by responsibility:
 `_evidence_support.py` supplies synthetic data and the `store` and `retained_fit`
 fixtures. Import fixtures explicitly in the test modules that use them.
 
-Next, split oversized provider modules one at a time, keeping small cohesive
+Strava queue tests are split by responsibility:
+
+- `test_strava_queue_discovery.py`: discovery windows, pagination, and backlog draining.
+- `test_strava_queue.py`: quotas, retries, and scheduled runs.
+- `test_strava_queue_maintenance.py`: refresh, reset, reconciliation, and coherent snapshots.
+- `test_strava_queue_cli_schema.py`: CLI validation and reporting, migrations, and database guards.
+
+These modules import synthetic builders and the `local` fixture from
+`_strava_queue_support.py` where needed.
+
+Split oversized provider modules one at a time, keeping small cohesive
 modules intact. Use unique filenames and keep the current flat
 layout until a separate change can verify how shared imports will resolve in
 subdirectories.
