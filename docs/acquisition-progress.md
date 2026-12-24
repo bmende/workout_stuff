@@ -520,6 +520,39 @@ Automated verification at this checkpoint: 846 passed; container execution and a
 wrong-owner fixture were skipped because the environment could not support them.
 This does not close the full acquisition-and-matching acceptance checklist.
 
+## Acquisition-and-matching acceptance checkpoint
+
+The L1–L11 mapping in `acquisition-and-matching-plan.md` was checked against the
+current test names. Two missing explicit assertions were added: persistence of all
+nine populated Strava streams, and redaction of malformed sensitive provider data
+through sync/status. Independent review covered those tests, the alignment change,
+and the confirmed-source review/summary-timing slice. Final automated verification
+was 911 passed and two environment skips (Docker unavailable; wrong-owner fixture
+unavailable), with Ruff, whitespace and staged privacy checks passing.
+
+After a verified schema-15 backup, a provider-free local reconcile processed 26 work
+items and 12 assessments in three bounded calls, with no errors or exhausted work.
+Four v5 normalized rows were appended; all previous normalized rows and acquisition
+metadata were preserved. Exact protected-state comparisons found no changes to
+links, decisions, canonical ownership, scheduler/provider state, quota or acquisition
+attempts. The limits are cooperative admission bounds, not hard interruption of an
+already admitted operation.
+
+The resulting current view contained two eligible, undecided, provisional low-band
+suggestions, both with close UTC-start support and no detected ambiguity. Detailed
+inputs from both providers now contain timing, distance and HR series, but availability
+is not sufficient comparable coverage. Both suggestions still report insufficient
+HR/distance-progression coverage, differing timer/moving semantics and unknown subtype.
+No links were applied. Low bands follow the existing detailed-evidence confidence
+policy; this checkpoint does not recalibrate those bands or establish match accuracy.
+
+L1–L11 have synthetic executable coverage and this bounded saved-data workflow has
+been verified. This closes the acquisition-and-matching implementation audit with
+those qualifications, not every manual fidelity scenario or the original container
+milestone. COROS detail output remains opaque/unmapped in saved evidence; full
+field-level combined analysis is beyond the summary-level review below. Scheduling
+configuration was preserved, not enabled, disabled or independently deployed.
+
 ## Confirmed-source review and summary timing
 
 `coaching review-activity ACTIVITY_ID` reads an active canonical activity's exact
