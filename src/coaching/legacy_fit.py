@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import re
 import sqlite3
@@ -17,6 +16,7 @@ from .acquisition_storage import json_text
 from .fit import MAX_FIT_BYTES
 from .locks import exclusive_lock
 from .storage import Store, utc_now
+from .strict_json import strict_json_loads
 
 _PREFIX = "coros:fit:"
 _DIGEST = re.compile(r"[0-9a-f]{64}")
@@ -144,18 +144,9 @@ def _split_key(key: object) -> tuple[str, str] | None:
 
 
 def _object(text: object, reason: str) -> dict:
-    def pairs(items):
-        result = dict(items)
-        if len(result) != len(items):
-            raise ValueError("duplicate JSON keys")
-        return result
-
-    def invalid_constant(_):
-        raise ValueError("non-JSON constant")
-
     if isinstance(text, str) and len(text) <= _MAX_JSON:
         try:
-            value = json.loads(text, object_pairs_hook=pairs, parse_constant=invalid_constant)
+            value = strict_json_loads(text)
             if isinstance(value, dict):
                 return value
         except (ValueError, RecursionError):

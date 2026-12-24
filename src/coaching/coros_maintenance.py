@@ -66,7 +66,7 @@ def refresh_status(store, source_ids):
 
 
 def _refresh_one(commands, source_id, pair, refresh_id):
-    def admit(db, now):
+    def admit(db, now, _observation_id):
         db.execute(
             """UPDATE coros_fit_refreshes SET state='requested', reason='interrupted',
                updated_at=? WHERE id=?""", (now, refresh_id),

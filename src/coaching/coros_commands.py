@@ -143,7 +143,8 @@ def _activity_pair(label_id: str, sport_type: int) -> dict[str, Any]:
 
 
 def _private_response(
-    data_dir: Path, tool: str, schema: dict[str, Any], arguments: dict[str, Any], response: Any
+    data_dir: Path, tool: str, schema: dict[str, Any], arguments: dict[str, Any], response: Any,
+    *, observation_id: str | None = None,
 ) -> dict[str, Any]:
     payload = {
         "tool": tool,
@@ -152,17 +153,25 @@ def _private_response(
         "acquired_at": int(time.time()),
         "response": response,
     }
+    fit = tool in _FIT_TOOLS
+    if fit:
+        if observation_id is None:
+            observation_id = secrets.token_hex(16)
+        if not isinstance(observation_id, str) or not re.fullmatch('[0-9a-f]{32}', observation_id):
+            raise CorosCommandError('invalid FIT observation ID')
+        payload['observation_id'] = observation_id
     # Preserve normal UTF-8 and escape lone surrogates in provider JSON strings.
     try:
         encoded = json.dumps(
-            payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+            payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=not fit,
         ).encode("utf-8", errors="backslashreplace")
     except (TypeError, ValueError, RecursionError):
         raise CorosCommandError('COROS response is not a supported JSON envelope') from None
     if len(encoded) > (68_000_000 if tool in _FIT_TOOLS else 2_000_000):
         raise CorosCommandError('COROS response exceeds the private envelope byte limit')
     digest = hashlib.sha256(encoded).hexdigest()
-    filename = f"{int(time.time())}-{tool}-{digest[:16]}.json"
+    observation_suffix = f'-{observation_id}' if fit else ''
+    filename = f"{int(time.time())}-{tool}-{digest[:16]}{observation_suffix}.json"
     temporary = f".{filename}.{secrets.token_hex(12)}.tmp"
     try:
         with ExitStack() as stack:
@@ -185,7 +194,10 @@ def _private_response(
                     handle.write(encoded)
                     handle.flush()
                     os.fsync(handle.fileno())
-                os.replace(temporary, filename, src_dir_fd=directory, dst_dir_fd=directory)
+                if fit:
+                    os.link(temporary, filename, src_dir_fd=directory, dst_dir_fd=directory)
+                else:
+                    os.replace(temporary, filename, src_dir_fd=directory, dst_dir_fd=directory)
                 os.fsync(directory)
                 for parent in reversed(parents):
                     os.fsync(parent)
@@ -196,7 +208,10 @@ def _private_response(
                     pass
     except (OSError, _Unresolved):
         raise CorosCommandError("private COROS response storage is unavailable or unsafe") from None
-    return {"sha256": digest, "path": f"raw/coros-mcp/{filename}"}
+    provenance = {'sha256': digest, 'path': f'raw/coros-mcp/{filename}'}
+    if fit:
+        provenance['observation_id'] = observation_id
+    return provenance
 
 
 def _extract_response(value: Any) -> Any:
@@ -333,7 +348,8 @@ class CorosCommands:
         )
 
     def _call(
-        self, tool: str, arguments: dict[str, Any], *, before_invoke=None, schema=None
+        self, tool: str, arguments: dict[str, Any], *, before_invoke=None, schema=None,
+        observation_id=None,
     ) -> tuple[Any, dict[str, Any], dict[str, Any]]:
         """Invoke one tool and retain a pointer to its exact private response envelope."""
         if schema is None:
@@ -353,7 +369,9 @@ class CorosCommands:
             return self.invoke(operation)
 
         response = self._with_cooldown(call)
-        provenance = _private_response(self.data_dir, tool, schema, arguments, response)
+        provenance = _private_response(
+            self.data_dir, tool, schema, arguments, response, observation_id=observation_id,
+        )
         if tool in _FIT_TOOLS:
             if isinstance(response, dict) and response.get("isError"):
                 raise CorosToolError(
@@ -439,9 +457,16 @@ class CorosCommands:
         properties = schema.get('properties')
         if isinstance(properties, dict) and 'limit' in properties:
             arguments["limit"] = 1
+        observation_id = secrets.token_hex(16)
+
+        def admit():
+            def bind(db, now):
+                on_admit(db, now, observation_id)
+
+            reserve_fit(self.store, self.clock(), bind if on_admit is not None else None)
+
         _, _, provenance = self._call(
-            tool, arguments, schema=schema,
-            before_invoke=lambda: reserve_fit(self.store, self.clock(), on_admit),
+            tool, arguments, schema=schema, before_invoke=admit, observation_id=observation_id,
         )
         status = {"status": "available", "provenance": provenance}
         self.store.set_state(f"coros:fit_request:{pair['labelId']}:{pair['sportType']}", status)

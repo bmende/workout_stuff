@@ -10,6 +10,7 @@ from sqlite3 import Error as SQLiteError
 from .config import Settings
 from .coros_commands import CorosCommandError, CorosCommands, _history_arguments
 from .coros_connection import CorosConnectionError, invoke_coros_operation
+from .coros_fit_reprocess import FitReprocessError, reprocess_fit, validate_reprocess_selection
 from .coros_maintenance import (
     reconcile_history,
     refresh_fit,
@@ -42,6 +43,7 @@ def add_arguments(children):
         ('reset', 'reset selected blocked or exhausted FIT jobs offline'),
         ('reconcile', 're-observe one history window without draining or resetting FIT jobs'),
         ('recover-fit', 'recover a page of retained FIT intents offline'),
+        ('reprocess-fit', 'reprocess the latest retained embedded FIT response offline'),
         ('verify-legacy-fit', 'explicitly verify a page of legacy FIT associations offline'),
         ('fit-orphans', 'inspect a page of unregistered FIT-shaped entries without writes'),
     ):
@@ -50,6 +52,10 @@ def add_arguments(children):
         child.set_defaults(command='coros-maintenance', maintenance_action=action)
         if action in {'reset', 'refresh', 'refresh-status'}:
             child.add_argument('source_ids', type=_number, metavar='SOURCE_ID', nargs='+')
+        elif action == 'reprocess-fit':
+            child.add_argument('source_id', type=_number, metavar='LOCAL_SOURCE_ID')
+            child.add_argument('--response', metavar='LOCAL_RESPONSE_REF',
+                               help='require this retained response SHA-256 reference')
         elif action == 'reconcile':
             child.add_argument('--start', required=True, help='inclusive date YYYY-MM-DD')
             child.add_argument('--end', required=True, help='inclusive date YYYY-MM-DD')
@@ -66,6 +72,9 @@ def add_arguments(children):
 def _arguments(args, action):
     if action in {'reset', 'refresh', 'refresh-status'}:
         return validate_selection(args.source_ids)
+    if action == 'reprocess-fit':
+        validate_reprocess_selection(args.source_id, args.response)
+        return dict(source_id=args.source_id, response=args.response)
     if action == 'reconcile':
         bounds = dict(start=date.fromisoformat(args.start), end=date.fromisoformat(args.end),
                       limit=args.limit, sport_type_codes=args.sport)
@@ -99,6 +108,8 @@ def run(args, extras):
     try:
         if action == 'recover-fit':
             output = asdict(recover_fit_intents(store, migrate=True, **selection))
+        elif action == 'reprocess-fit':
+            output = asdict(reprocess_fit(store, migrate=True, **selection))
         elif action == 'verify-legacy-fit':
             output = asdict(verify_legacy_coros_fit_associations(store, migrate=True, **selection))
         elif action == 'fit-orphans':
@@ -129,6 +140,9 @@ def run(args, extras):
         return 1
     except CorosBudgetStop as exc:
         output = {'stop': 'budget', 'budget_reason': exc.reason}
+    except FitReprocessError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
     except CorosConnectionError:
         print('provider_unavailable', file=sys.stderr)
         return 1

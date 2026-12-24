@@ -302,6 +302,7 @@ coaching coros refresh-status SOURCE_ID [SOURCE_ID ...]
 coaching coros reset SOURCE_ID [SOURCE_ID ...]
 coaching coros reconcile --start YYYY-MM-DD --end YYYY-MM-DD --limit 20
 coaching coros recover-fit --limit 5 --cursor 0
+coaching coros reprocess-fit LOCAL_SOURCE_ID [--response LOCAL_RESPONSE_REF]
 coaching coros verify-legacy-fit --limit 5 --cursor 0
 coaching coros fit-orphans --limit 5
 ```
@@ -310,6 +311,20 @@ Refresh explicitly requests fresh FIT delivery for completed jobs; results are
 separate from the job and a failure preserves last-good data. Reset only requeues
 selected blocked or exhausted jobs and does not authenticate or fetch. Reconcile
 re-observes one history window; it does not reset attempts or certify completeness.
+
+`reprocess-fit` validates the latest saved FIT request for one local source. It
+accepts only a retained response with embedded FIT bytes and an original fetch
+timestamp. The optional `--response` asserts an exact SHA-256 reference from the
+private request provenance; it is not a path or a way to select older responses.
+The command does not contact COROS or spend an attempt. It records when the
+response was reprocessed separately from when it was fetched. It can complete
+an eligible unfinished FIT job but will not replace an existing verified FIT or
+supersede a live acquisition intent. If reprocessing was interrupted after its
+intent was written, use `recover-fit` to resume it. A job left `requested` before
+an intent was written can use `reprocess-fit` only when the saved response matches
+its recorded request attempt. Older responses without that binding can still be
+reprocessed for eligible non-`requested` jobs; an unbound `requested` job follows
+the normal queue retry policy.
 
 Recovery and legacy verification are independent offline actions. Follow each
 page's `next_cursor` until it is `null`; retry from zero to recheck unresolved

@@ -210,3 +210,55 @@ BEGIN
     SELECT RAISE(ABORT, 'FIT intent source key is immutable');
 END;
 """
+
+# Existing intent immutability triggers also cover this provenance.
+_UTC_SECONDS = '[0-9]' * 4 + '-' + '[0-9]' * 2 + '-' + '[0-9]' * 2 + 'T' + ':'.join(
+    ['[0-9]' * 2] * 3,
+)
+MIGRATION_15 = f"""
+ALTER TABLE coros_fit_jobs ADD COLUMN request_observation_id TEXT CHECK (
+    request_observation_id IS NULL OR (
+        length(request_observation_id)=32 AND request_observation_id NOT GLOB '*[^0-9a-f]*'
+    )
+);
+ALTER TABLE live_fit_intents ADD COLUMN reprocess_provenance_json TEXT;
+CREATE TRIGGER live_fit_reprocess_validate BEFORE INSERT ON live_fit_intents
+WHEN NEW.reprocess_provenance_json IS NOT NULL
+BEGIN
+    SELECT CASE
+        WHEN typeof(NEW.reprocess_provenance_json)!='text'
+          OR length(CAST(NEW.reprocess_provenance_json AS BLOB))>512
+          OR NOT json_valid(NEW.reprocess_provenance_json)
+        THEN RAISE(ABORT, 'invalid FIT replay provenance')
+    END;
+    SELECT CASE WHEN NOT EXISTS (
+        SELECT 1 FROM (
+            SELECT json_extract(NEW.reprocess_provenance_json,'$.kind') AS kind,
+                   json_extract(NEW.reprocess_provenance_json,'$.fetched_at_epoch_seconds')
+                       AS fetched,
+                   json_extract(NEW.reprocess_provenance_json,'$.processed_at') AS processed,
+                   json_extract(NEW.reprocess_provenance_json,'$.observation_ref') AS observation
+        ) WHERE NEW.delivery_proof='base64-v1' AND NEW.refresh_id IS NULL
+          AND json_type(NEW.reprocess_provenance_json)='object'
+          AND (SELECT count(*) FROM json_each(NEW.reprocess_provenance_json))=4
+          AND (SELECT count(DISTINCT key) FROM json_each(NEW.reprocess_provenance_json))=4
+          AND kind='retained_response'
+          AND json_type(NEW.reprocess_provenance_json,'$.fetched_at_epoch_seconds')='integer'
+          AND typeof(fetched)='integer' AND fetched BETWEEN 0 AND 253402300799
+          AND NEW.acquired_at=strftime('%Y-%m-%dT%H:%M:%S+00:00',fetched,'unixepoch')
+          AND typeof(processed)='text' AND length(CAST(processed AS BLOB))=32
+          AND processed GLOB '{_UTC_SECONDS}.{'[0-9]' * 6}+00:00'
+          AND substr(processed,1,4)!='0000'
+          AND substr(processed,1,19)=strftime(
+              '%Y-%m-%dT%H:%M:%S',substr(processed,1,19),'+0 seconds'
+          )
+          AND typeof(observation)='text' AND (
+              (observation='legacy:' || NEW.response_sha256
+               AND substr(NEW.response_path,-22)='-' || substr(NEW.response_sha256,1,16) || '.json')
+              OR (length(CAST(observation AS BLOB))=32 AND observation NOT GLOB '*[^0-9a-f]*'
+               AND substr(NEW.response_path,-55)='-' || substr(NEW.response_sha256,1,16)
+                   || '-' || observation || '.json')
+          )
+    ) THEN RAISE(ABORT, 'invalid FIT replay provenance') END;
+END;
+"""

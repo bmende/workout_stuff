@@ -156,7 +156,7 @@ def test_recovery_cli_real_intent_locked_migration(tmp_path, monkeypatch, capsys
         'next_cursor': None, 'outcomes': [{'intent_id': 1, 'reason': None, 'status': 'recovered'}],
     }
     assert counts(commands.store) == (1, 1, 1, 1, 1)
-    assert rows(commands.store, 'SELECT max(version) FROM schema_migrations') == [(14,)]
+    assert rows(commands.store, 'SELECT max(version) FROM schema_migrations') == [(15,)]
     assert len(calls) == 1
 
 

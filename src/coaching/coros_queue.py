@@ -34,13 +34,14 @@ def _drain(commands, limit, deadline):
         source_id, attempts = job['source_id'], job['attempts']
         pair = {'labelId': job['label_id'], 'sportType': job['sport_type']}
 
-        def admit(db, now, *, source_id=source_id):
+        def admit(db, now, observation_id, *, source_id=source_id):
             nonlocal attempts
             attempts += 1
             db.execute(
                 """UPDATE coros_fit_jobs SET state='requested', attempts=?, updated_at=?,
-                   due_at=?, reason='interrupted' WHERE source_id=?""",
-                (attempts, now, now + min(300 * 2 ** (attempts - 1), 3600), source_id),
+                   due_at=?, reason='interrupted', request_observation_id=? WHERE source_id=?""",
+                (attempts, now, now + min(300 * 2 ** (attempts - 1), 3600),
+                 observation_id, source_id),
             )
 
         try:

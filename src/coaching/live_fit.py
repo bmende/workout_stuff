@@ -7,7 +7,7 @@ import secrets
 import sqlite3
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
@@ -197,7 +197,7 @@ def _complete(namespace, pair, intent, fit_pin, response_pin, *, job_clock=None)
     name = f"{digest}.fit"
     parser, tool = intent["parser_version"], intent["tool"]
     delivery = "blob" if intent["delivery_proof"] == "base64-v1" else "url"
-    provenance = {"sha256": intent["response_sha256"], "path": intent["response_path"]}
+    provenance = _intent_response_reference(intent)
     os.fsync(fit_pin.fd)
     os.fsync(fit_pin.directory.fd)
     with namespace.connection() as db:
@@ -208,6 +208,10 @@ def _complete(namespace, pair, intent, fit_pin, response_pin, *, job_clock=None)
         if checked_source(db, pair, snapshot=True) != (source_id, intent["source_snapshot"]):
             raise _Unresolved("source_identity_changed")
         refresh_id = intent['refresh_id'] if 'refresh_id' in intent.keys() else None
+        if _reprocess_provenance(intent) is not None:
+            from .coros_fit_reprocess import _check_reprocess_selection
+
+            _check_reprocess_selection(db, source_id, pair, provenance, intent_id=intent['id'])
         if refresh_id is not None and not db.execute(
             'SELECT 1 FROM coros_fit_refreshes WHERE id=? AND source_id=? AND intent_id=?',
             (refresh_id, source_id, intent['id']),
@@ -402,7 +406,33 @@ def _checkpoint(stage):
 
 
 def _intent(db, intent_id):
-    return db.execute("SELECT * FROM live_fit_intents WHERE id=?", (intent_id,)).fetchone()
+    version = db.execute(
+        'SELECT max(version) FROM schema_migrations WHERE version IN (13,15)',
+    ).fetchone()[0]
+    columns = '''id, source_record_id, provider, label_id, sport_type, source_snapshot,
+                 sha256, bytes, parser_version, acquired_at, tool, delivery_proof,
+                 response_sha256, response_path, request_sha256, url_sha256, final_url_sha256'''
+    if version is not None:
+        columns += ', refresh_id'
+    if version == 15:
+        # The namespace's text factory can return None for malformed UTF-8. Determine
+        # presence in SQL and read only bounded bytes, before decoding explicitly.
+        columns += ''', reprocess_provenance_json IS NOT NULL AS proof_present,
+                       CASE WHEN typeof(reprocess_provenance_json)='text'
+                              AND length(CAST(reprocess_provenance_json AS BLOB))<=512
+                            THEN CAST(reprocess_provenance_json AS BLOB) END AS proof_bytes'''
+    row = db.execute(f'SELECT {columns} FROM live_fit_intents WHERE id=?', (intent_id,)).fetchone()
+    if row is None:
+        return None
+    intent = dict(row)
+    if intent.pop('proof_present', False):
+        proof = intent.pop('proof_bytes')
+        if not isinstance(proof, bytes) or not proof or not proof.isascii():
+            raise _Unresolved('invalid_reprocess_provenance')
+        intent['reprocess_provenance_json'] = proof.decode('ascii')
+    else:
+        intent.pop('proof_bytes', None)
+    return intent
 
 
 def _verified_fit(raw, intent, files):
@@ -424,14 +454,75 @@ def _mark_job_complete(db, source_id, pair, now):
     )
 
 
-def commit_live_fit(namespace, pair, source, *, tool, provenance, retrieve, job_clock=None,
-                    refresh_id=None):
+def _intent_response_reference(intent):
+    from .coros_fit import _response_reference
+
+    path, digest = intent['response_path'], intent['response_sha256']
+    _, _, observation_id = _response_reference(path, digest)
+    return {'path': path, 'sha256': digest, 'observation_id': observation_id}
+
+
+def _reprocess_provenance(intent):
+    if 'reprocess_provenance_json' in intent.keys():
+        return intent['reprocess_provenance_json']
+    return None
+
+
+def _observation_ref(provenance):
+    # Legacy pointers identify retained evidence, not a distinct provider invocation.
+    return provenance.get('observation_id') or 'legacy:' + provenance['sha256']
+
+
+def _validate_reprocess_proof(intent, encoded, fetched, kind, provenance):
+    reason = 'invalid_reprocess_provenance'
+    if not isinstance(encoded, str) or len(encoded) > 512 or not encoded.isascii():
+        raise _Unresolved(reason)
+    proof = _object(encoded, reason)
+    if proof.keys() != {'kind', 'fetched_at_epoch_seconds', 'processed_at', 'observation_ref'}:
+        raise _Unresolved(reason)
+    processed = proof['processed_at']
+    try:
+        stamp = datetime.fromisoformat(processed)
+        canonical = stamp.isoformat(timespec='microseconds')
+    except (TypeError, ValueError, OverflowError):
+        raise _Unresolved(reason) from None
+    if (
+        proof['kind'] != 'retained_response'
+        or type(proof['fetched_at_epoch_seconds']) is not int
+        or proof['fetched_at_epoch_seconds'] != fetched
+        or _retained_fetch_time(fetched) != intent['acquired_at']
+        or stamp.tzinfo != UTC
+        or canonical != processed
+        or proof['observation_ref'] != _observation_ref(provenance)
+        or kind != 'blob'
+        or intent['delivery_proof'] != 'base64-v1'
+        or intent['refresh_id'] is not None
+    ):
+        raise _Unresolved(reason)
+
+
+def _retained_fetch_time(value):
+    if type(value) is not int or not 0 <= value <= 253402300799:
+        raise _Unresolved('invalid_response_fetch_timestamp')
+    return (datetime(1970, 1, 1, tzinfo=UTC) + timedelta(seconds=value)).isoformat()
+
+
+def commit_live_fit(namespace, pair, source, *, tool, provenance, retrieve=None, job_clock=None,
+                    refresh_id=None, reprocess=False):
     """Prove delivery, commit intent on an owned connection, then promote and complete."""
     from .coros_fit import _embedded, _response
+    from .coros_fit_reprocess import _check_reprocess_selection
 
+    if reprocess and (retrieve is not None or refresh_id is not None):
+        raise LiveFitError('Invalid COROS FIT reprocess mode')
     with ExitStack() as files:
         raw = _directory(namespace.data_fd, "raw", files)
-        kind, value, request_digest, response_pin = _response(raw, provenance, tool, pair, files)
+        kind, value, request_digest, response_pin, fetched = _response(
+            raw, provenance, tool, pair, files,
+        )
+        acquired_at = _retained_fetch_time(fetched) if reprocess else None
+        if reprocess and kind != 'blob':
+            raise _Unresolved('response_not_embedded')
         url_digest = final_url_digest = None
         if kind == "blob":
             data = _embedded(value)
@@ -464,15 +555,26 @@ def commit_live_fit(namespace, pair, source, *, tool, provenance, retrieve, job_
             db.execute("BEGIN IMMEDIATE")
             if checked_source(db, pair, snapshot=True) != source:
                 raise _Unresolved("source_identity_changed")
-            refresh_columns = ', refresh_id' if refresh_id is not None else ''
-            refresh_values = ', ?' if refresh_id is not None else ''
+            extra = {}
+            if refresh_id is not None:
+                extra['refresh_id'] = refresh_id
+            now = utc_now()
+            if reprocess:
+                _check_reprocess_selection(db, source[0], pair, provenance)
+                extra['reprocess_provenance_json'] = json.dumps({
+                    'kind': 'retained_response', 'fetched_at_epoch_seconds': fetched,
+                    'processed_at': datetime.fromisoformat(now).isoformat(timespec='microseconds'),
+                    'observation_ref': _observation_ref(provenance),
+                }, sort_keys=True)
+            columns = ''.join(f', {column}' for column in extra)
+            placeholders = ', ?' * len(extra)
             intent_id = db.execute(
                 f"""INSERT INTO live_fit_intents
                    (source_record_id, provider, label_id, sport_type, source_snapshot,
                     sha256, bytes, parser_version, acquired_at, tool, delivery_proof,
                     response_sha256, response_path, request_sha256, url_sha256, final_url_sha256
-                    {refresh_columns})
-                   VALUES (?, 'coros', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?{refresh_values})""",
+                    {columns})
+                   VALUES (?, 'coros', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?{placeholders})""",
                 (
                     source[0],
                     pair["labelId"],
@@ -481,7 +583,7 @@ def commit_live_fit(namespace, pair, source, *, tool, provenance, retrieve, job_
                     digest,
                     size,
                     parser,
-                    utc_now(),
+                    acquired_at if reprocess else now,
                     tool,
                     proof,
                     provenance["sha256"],
@@ -489,7 +591,7 @@ def commit_live_fit(namespace, pair, source, *, tool, provenance, retrieve, job_
                     request_digest,
                     url_digest,
                     final_url_digest,
-                    *((refresh_id,) if refresh_id is not None else ()),
+                    *extra.values(),
                 ),
             ).lastrowid
             intent = _intent(db, intent_id)
@@ -552,10 +654,10 @@ def _recover_one(namespace, raw, intent_id):
         except (TypeError, ValueError):
             raise _Unresolved("invalid_intent") from None
         pair = {"labelId": intent["label_id"], "sportType": sport}
-        provenance = {"path": intent["response_path"], "sha256": intent["response_sha256"]}
+        provenance = _intent_response_reference(intent)
         with ExitStack() as files:
             try:
-                kind, value, request_digest, response_pin = _response(
+                kind, value, request_digest, response_pin, fetched = _response(
                     raw,
                     provenance,
                     intent["tool"],
@@ -564,13 +666,18 @@ def _recover_one(namespace, raw, intent_id):
                 )
             except CorosCommandError:
                 raise _Unresolved("invalid_response_delivery") from None
+            reprocess = _reprocess_provenance(intent)
+            if reprocess is not None:
+                _validate_reprocess_proof(intent, reprocess, fetched, kind, provenance)
             if request_digest != intent["request_sha256"]:
                 raise _Unresolved("response_request_mismatch")
+            delivered = None
             if kind == "blob" and intent["delivery_proof"] == "base64-v1":
                 delivered = _embedded(value)
                 if len(delivered) != intent["bytes"] or _hash(delivered) != intent["sha256"]:
                     raise _Unresolved("embedded_payload_mismatch")
-                del delivered
+                if reprocess is None:
+                    delivered = None
             elif kind == "url" and intent["delivery_proof"] == "approved-https-v1":
                 if (
                     _hash(value.encode(errors="surrogatepass")) != intent["url_sha256"]
@@ -580,9 +687,30 @@ def _recover_one(namespace, raw, intent_id):
                     raise _Unresolved("url_receipt_mismatch")
             else:
                 raise _Unresolved("delivery_proof_mismatch")
+            if reprocess is not None:
+                from .coros_fit_reprocess import _check_reprocess_selection
+
+                with namespace.connection() as db:
+                    source_id = intent['source_record_id']
+                    if checked_source(db, pair, snapshot=True) != (
+                        source_id, intent['source_snapshot'],
+                    ):
+                        raise _Unresolved('source_identity_changed')
+                    _check_reprocess_selection(db, source_id, pair, provenance, intent_id=intent_id)
             del value
-            data, fit_pin = _verified_fit(raw, intent, files)
-            _parse(data, intent['parser_version'])
+            try:
+                data, fit_pin = _verified_fit(raw, intent, files)
+            except _Unresolved as exc:
+                if delivered is None or str(exc) != 'missing_file':
+                    raise
+                # This is an explicitly approved embedded replay, not a new acquisition.
+                _parse(delivered, intent['parser_version'])
+                response_pin.check()
+                _promote(raw, f"{intent['sha256']}.fit", delivered)
+                del delivered
+                _, fit_pin = _verified_fit(raw, intent, files)
+            else:
+                _parse(data, intent['parser_version'])
             _complete(namespace, pair, intent, fit_pin, response_pin)
         return FitRecoveryOutcome(intent_id, "recovered")
     except _Unresolved as exc:

@@ -2,7 +2,6 @@
 
 import base64
 import hashlib
-import json
 import os
 import re
 import stat
@@ -13,7 +12,7 @@ from pathlib import Path
 from .coros_commands import _LOCK, CorosCommandError
 from .downloads import download_fit
 from .fit import MAX_FIT_BYTES
-from .legacy_fit import _Unresolved
+from .legacy_fit import _DIGEST, _Unresolved
 from .live_fit import (
     LiveFitError,
     _directory,
@@ -23,6 +22,12 @@ from .live_fit import (
     commit_live_fit,
     fit_namespace,
     verified_completion,
+)
+from .strict_json import strict_json_loads
+
+_RESPONSE_PATH = re.compile(
+    r'raw/coros-mcp/(-?[0-9]{1,20}-(downloadActivityFitFiles|queryActivityFitFileDownloadUrls)'
+    r'-([a-f0-9]{16})(?:-([a-f0-9]{32}))?\.json)',
 )
 
 _DELIVERY_ERROR = "FIT delivery format unavailable or ambiguous; private response review required"
@@ -106,29 +111,35 @@ def _private_bytes(dir_fd, name, limit):
         return data
 
 
+def _response_reference(path, digest):
+    match = _RESPONSE_PATH.fullmatch(path) if isinstance(path, str) else None
+    if not match or not isinstance(digest, str) or not _DIGEST.fullmatch(digest):
+        raise _Unresolved('invalid_response_reference')
+    name, tool, prefix, observation_id = match.groups()
+    if prefix != digest[:16]:
+        raise _Unresolved('invalid_response_reference')
+    return name, tool, observation_id
+
+
 def _response(raw, provenance, tool, pair, files):
-    path, digest = provenance["path"], provenance["sha256"]
-    if (
-        tool not in ("downloadActivityFitFiles", "queryActivityFitFileDownloadUrls")
-        or not isinstance(path, str)
-        or not isinstance(digest, str)
-    ):
-        raise _Unresolved("invalid_response_reference")
-    match = re.fullmatch(r"raw/coros-mcp/(-?\d{1,20}-" + tool + r"-([a-f0-9]{16})\.json)", path)
-    if not match or not re.fullmatch(r"[a-f0-9]{64}", digest) or match[2] != digest[:16]:
-        raise _Unresolved("invalid_response_reference")
-    directory = _directory(raw, "coros-mcp", files, missing="missing_response")
+    path, digest = provenance.get('path'), provenance.get('sha256')
+    name, observed_tool, observation_id = _response_reference(path, digest)
+    if tool != observed_tool or provenance.get('observation_id') != observation_id:
+        raise _Unresolved('invalid_response_reference')
+    directory = _directory(raw, 'coros-mcp', files, missing='missing_response')
     try:
-        encoded, pin = _snapshot(directory, match[1], 68_000_000, files)
+        encoded, pin = _snapshot(directory, name, 68_000_000, files)
     except _Unresolved as exc:
         raise _Unresolved("response_" + str(exc)) from None
     if hashlib.sha256(encoded).hexdigest() != digest:
         raise _Unresolved("response_digest_mismatch")
     try:
-        saved = json.loads(encoded)
+        saved = strict_json_loads(encoded.decode('utf-8'))
         arguments = saved["arguments"]
         if (
-            saved["tool"] != tool
+            ('observation_id' in saved) != (observation_id is not None)
+            or saved.get('observation_id') != observation_id
+            or saved["tool"] != tool
             or not isinstance(arguments, dict)
             or arguments.get("labelId") != pair["labelId"]
             or type(arguments.get("sportType")) is not int
@@ -144,7 +155,7 @@ def _response(raw, provenance, tool, pair, files):
     except (KeyError, TypeError, ValueError, RecursionError):
         raise _Unresolved("invalid_response_request") from None
     kind, value = _delivery(envelope, pair)
-    return kind, value, _json_hash(arguments), pin
+    return kind, value, _json_hash(arguments), pin, saved.get('acquired_at')
 
 
 def _embedded(value):
