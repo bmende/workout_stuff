@@ -32,7 +32,19 @@ Strava queue tests are split by responsibility:
 These modules import synthetic builders and the `local` fixture from
 `_strava_queue_support.py` where needed.
 
-Split oversized provider modules one at a time, keeping small cohesive
-modules intact. Use unique filenames and keep the current flat
-layout until a separate change can verify how shared imports will resolve in
-subdirectories.
+`coros/` contains standalone COROS tests for callbacks, CLI authorization,
+connection, activity details, read boundaries, regions, and text responses.
+Run these on their own with `.venv/bin/python -m pytest tests/coros`.
+They inherit the root privacy fixture without changing pytest's import mode.
+
+COROS transport tests stay at the root alongside the provider and FIT helpers
+that they import:
+
+- `test_coros_transport.py`: transport budgets, quotas, and queue behavior.
+- `test_coros_transport_streams.py`: schema references, SSE framing, and stream cleanup.
+
+Both explicitly import the `queue` fixture from `test_provider_jobs.py` and use
+synthetic transport classes from `_coros_transport_support.py`.
+Keep filenames unique across the suite. Before moving another group, verify
+standalone imports and compare effective fixture definitions as well as collected
+node IDs.

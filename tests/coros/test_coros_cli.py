@@ -3,6 +3,8 @@
 import sys
 import types
 
+# Load the parser dependency before either test replaces coros_connection.
+from coaching import coros_maintenance_cli  # noqa: F401
 from coaching.cli import main
 
 
