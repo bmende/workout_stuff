@@ -453,6 +453,7 @@ class McpSdkProtocol:
         callback_handler: Any | None = None,
         operation: McpOperation | None = None,
         operation_deadline: float | None = None,
+        require_bearer: bool = False,
     ) -> tuple[list[dict[str, Any]], str | None] | tuple[list[dict[str, Any]], str | None, Any]:
         """Initialize an MCP session and optionally perform one approved read operation.
 
@@ -510,6 +511,26 @@ class McpSdkProtocol:
                     # MCP 1.30 loads tokens without restoring their expiry clock.
                     provider_self.context.update_token_expiry(tokens)
 
+            async def _handle_refresh_response(provider_self: Any, response: Any) -> bool:
+                from pydantic import ValidationError
+
+                context = provider_self.context
+                previous = context.current_tokens
+                if response.status_code == 200 and previous is not None and previous.refresh_token:
+                    try:
+                        refreshed = self.OAuthToken.model_validate_json(await response.aread())
+                    except ValidationError:
+                        pass  # Let the SDK handle invalid responses as usual.
+                    else:
+                        if "refresh_token" not in refreshed.model_fields_set:
+                            # An omitted token remains valid for this refresh grant only.
+                            refreshed.refresh_token = previous.refresh_token
+                            await context.storage.set_tokens(refreshed)
+                            context.current_tokens = refreshed
+                            context.update_token_expiry(refreshed)
+                            return True
+                return await super()._handle_refresh_response(response)
+
             async def _handle_protected_resource_response(
                 provider_self: Any, response: Any
             ) -> bool:
@@ -552,18 +573,20 @@ class McpSdkProtocol:
             oauth_metadata_url,
             metadata.token_endpoint,
         }
-        if metadata.registration_endpoint:
+        if metadata.registration_endpoint and not require_bearer:
             allowed_requests.add(metadata.registration_endpoint)
 
         async def validate_request(request: Any) -> None:
             # Check before sending: response validation alone is too late to stop
             # an SDK discovery challenge from causing an arbitrary network request.
-            if str(request.url) not in allowed_requests:
+            url = str(request.url)
+            if url not in allowed_requests:
                 raise CorosConnectionError("COROS SDK attempted an unapproved request")
-            if str(request.url) != endpoint and request.headers.get("Authorization", "").startswith(
-                "Bearer "
-            ):
+            bearer = request.headers.get("Authorization", "").startswith("Bearer ")
+            if url != endpoint and bearer:
                 raise CorosConnectionError("COROS bearer tokens cannot cross resource boundaries")
+            if require_bearer and url == endpoint and not bearer:
+                raise CorosAuthError("COROS requires stored bearer authorization")
 
         rejected = False
         failure = None
@@ -586,7 +609,11 @@ class McpSdkProtocol:
         async def admit_request(request):
             nonlocal tool_admitted
             check_cleanup(request)
-            await validate_request(request)
+            try:
+                await validate_request(request)
+            except CorosAuthError as exc:
+                record_failure(request, exc, wake=True)
+                raise
             before_send = None
             if (self.on_tool_admit is not None and not tool_admitted
                     and request.method == 'POST' and str(request.url) == endpoint
@@ -611,6 +638,10 @@ class McpSdkProtocol:
                 record_failure(request, exc, wake=True)
                 raise
             if not interactive and str(request.url) == endpoint:
+                if require_bearer and response.status_code in (401, 403):
+                    exc = CorosAuthError('COROS authorization was rejected')
+                    record_failure(request, exc, wake=True)
+                    raise exc
                 if response.status_code == 403:
                     rejected = True
                     raise CorosAuthError('COROS authorization was rejected')
@@ -747,7 +778,7 @@ async def _discover_resource(sdk, endpoint, deadline):
 
 async def _discover_async(
     data_dir: Path, *, interactive: bool, endpoint: str, print_url: bool, timeout_seconds: float,
-    budget=None,
+    budget=None, verify_only: bool = False,
 ) -> dict[str, Any]:
     sdk = McpSdkProtocol(timeout_seconds=timeout_seconds, **(
         {} if budget is None else {'budget': budget}
@@ -757,10 +788,12 @@ async def _discover_async(
     store = PrivateConnectionStore(data_dir, metadata, sdk)
     tools, server_version = await sdk.run(
         endpoint, metadata, store, interactive=interactive, print_url=print_url,
-        operation_deadline=deadline,
+        operation_deadline=deadline, **({'require_bearer': True} if verify_only else {}),
     )
     if not isinstance(tools, list):
         raise CorosConnectionError("COROS returned an invalid tool inventory")
+    if verify_only:
+        return {}
     _save_schemas(store, data_dir, tools, server_version)
     return {"provider": "coros", "endpoint": endpoint, "tools": _safe_inventory(tools)}
 
@@ -827,14 +860,18 @@ def discover_coros(
     print_url: bool = False,
     timeout_seconds: float = _TIMEOUT_SECONDS,
     budget: CorosTransportBudget | None = None,
+    verify_only: bool = False,
 ) -> dict[str, Any]:
-    """Synchronously authorize only on explicit request and list MCP tool schemas."""
+    """List MCP tools; verification requires bearer auth and does not cache schemas."""
+    if verify_only and interactive:
+        raise ValueError("COROS verification does not support interactive authorization")
     logging.getLogger("mcp").setLevel(logging.CRITICAL)
     budget = budget if budget is not None else CorosTransportBudget()
     try:
         return asyncio.run(_discover_async(
             data_dir, interactive=interactive, endpoint=endpoint,
             print_url=print_url, timeout_seconds=timeout_seconds, budget=budget,
+            verify_only=verify_only,
         ))
     except CorosConnectionError:
         raise

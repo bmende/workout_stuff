@@ -147,19 +147,36 @@ and flag conflicts; do not classify every ride's power as measured or use estima
 as ground truth for power-based metrics. This is an analysis policy, not a claim
 that automated equipment-aware classification is implemented.
 
-## Local provider status
+## Provider status
 
-`coaching status` checks local configuration and stored authorization, without
-contacting either provider. Each provider entry is an object rather than the older
-boolean placeholder. Strava includes `application_configured` (both client ID and
-secret supplied). Both providers report `stored_authorization` as `present`,
-`absent` or `unreadable`. Status does not include a live-connectivity field or
-perform a live check. COROS checks its
-separate MCP credential store, not the Strava token file. Registration without a
-token is not stored authorization. Presence does not verify expiry, refreshability,
-scopes or provider acceptance; unreadable credentials are reported without exposing
-contents or private file paths. Scheduling enablement remains a separate setting
-shown by `coaching sync status`.
+`coaching status` is offline. Strava reports `application_configured` (both client
+ID and secret supplied). Both providers report `stored_authorization` as `present`,
+`absent` or `unreadable`. COROS checks its own MCP credential store; registration
+without a token does not count. Presence does not establish expiry, refreshability,
+scopes or provider acceptance.
+
+```bash
+coaching status --verify
+coaching status --verify --provider strava
+coaching status --verify --provider coros
+```
+
+Verification contacts both providers unless you select one. A selected provider gets
+an additional `live_connection` object with `status` (`success` or `failure`), a
+fixed `reason`, and a UTC `checked_at` timestamp. Exit status is 1 if any selected
+check fails, including when it cannot run because credentials are missing or the
+writer lock is unavailable. Unselected providers report local inventory only.
+
+- Strava `activity_list_read` means the API returned a valid one-item activity page
+  or an empty page. It does not establish access to private activities or streams.
+- COROS `authenticated_tools_list` means bearer-authenticated MCP initialization and
+  tool listing succeeded. No tool is called; activity access is not verified.
+
+Checks never open a consent browser, import data, cache tool schemas, or change
+sync settings. They can refresh expired tokens and save rotated credentials under
+the shared writer lock. Results are not persisted and do not include provider
+payloads, identifiers, token values, or raw errors. Use `coaching sync status` to
+see scheduling state separately.
 
 ## Local activity inventory
 

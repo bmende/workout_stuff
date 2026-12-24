@@ -554,6 +554,30 @@ inspection below establishes a bounded supplemental summary. Full field-level
 combined analysis is beyond the summary-level review below. Scheduling
 configuration was preserved, not enabled, disabled or independently deployed.
 
+## Explicit connection verification and isolated review check
+
+Ordinary `coaching status` remains offline and does not initialize or migrate the
+database. `coaching status --verify` performs bounded read-only live checks, with
+`--provider strava` or `--provider coros` selecting just one. Results separate local
+credential inventory from UTC-stamped success/failure evidence. Strava checks a
+one-item activity-list read; COROS verifies bearer-authenticated initialization and
+tool discovery, not activity-tool permission or FIT availability. There is no
+interactive authorization, browser, activity import or scheduler change. Existing
+refresh flows use the shared writer lock; COROS preserves a valid refresh token
+when a successful refresh response omits its replacement. Checks are not persisted
+as a claim of ongoing connectivity. Mock protocol tests cover rotation, omission,
+redaction, selection, locking and unchanged database state. No live check was run
+against real providers during implementation.
+
+A separate private simulation copied a consistent real database snapshot and one
+verified FIT into an isolated private directory. One current provisional candidate
+was confirmed and its receipt replayed only in that copy. Both providers produced
+normalized summary and detailed review sections, including explicit disagreements,
+FIT interval/lap metrics and Strava sample summaries. This verifies execution on
+saved inputs, not the real-world identity of the pair. The original database,
+present sidecars, lock and referenced source file were checked byte-for-byte
+unchanged; the temporary copy was removed. No real link or decision was applied.
+
 ## COROS detail supplement
 
 A subsequent bounded inspection resolved the saved detail format: the two retained

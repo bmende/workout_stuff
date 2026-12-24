@@ -73,7 +73,9 @@ def parser() -> argparse.ArgumentParser:
     )
     sub = result.add_subparsers(dest="command", required=True)
     sub.add_parser("init", help="create private data directory and SQLite schema")
-    sub.add_parser("status", help="show local status without provider calls")
+    status = sub.add_parser("status", help="show local status; verify providers only on request")
+    status.add_argument("--verify", action="store_true", help="run read-only provider checks")
+    status.add_argument("--provider", choices=("strava", "coros"), help="verify only this provider")
     add_match_arguments(sub)
     fit_import = sub.add_parser("import-fit", help="import an explicit local FIT or FIT.GZ file")
     fit_import.add_argument("path", type=Path)
@@ -504,6 +506,8 @@ def main(argv: list[str] | None = None) -> int:
         return check_private_artifacts()
     if args.command == "review-fit":
         return _review_fit_command(args)
+    if args.command == "status" and args.provider and not args.verify:
+        command_parser.error("status --provider requires --verify")
     maintenance = args.command in {"strava-reset", "strava-refresh", "strava-reconcile"}
     try:
         settings = (
@@ -518,10 +522,26 @@ def main(argv: list[str] | None = None) -> int:
                 settings.strava_client_secret,
                 settings.coros_allowed_hosts,
             )
+        if args.command == "status":
+            from .provider_status import provider_status
+
+            providers = provider_status(settings, verify=args.verify, provider=args.provider)
+            print(json.dumps({
+                "data_dir": str(settings.data_dir),
+                "timezone": settings.timezone.key,
+                "providers": providers,
+            }, sort_keys=True))
+            return int(any(
+                entry.get("live_connection", {}).get("status") == "failure"
+                for entry in providers.values()
+            ))
         settings.initialize()
         store = Store(settings.database_path)
         store.migrate()
     except (SQLiteError, OSError, ValueError, TypeError, AttributeError, RuntimeError):
+        if args.command == "status":
+            print("Status failed: local configuration unavailable", file=sys.stderr)
+            return 1
         if not maintenance:
             raise
         print("Strava maintenance failed: local configuration or storage unavailable",
@@ -794,20 +814,6 @@ def main(argv: list[str] | None = None) -> int:
                         "coros-tools never opens a consent browser. "
                         "This guidance command does not contact COROS."
                     ),
-                },
-                sort_keys=True,
-            )
-        )
-        return 0
-    if args.command == "status":
-        from .provider_status import provider_status
-
-        print(
-            json.dumps(
-                {
-                    "data_dir": str(settings.data_dir),
-                    "timezone": settings.timezone.key,
-                    "providers": provider_status(settings),
                 },
                 sort_keys=True,
             )
