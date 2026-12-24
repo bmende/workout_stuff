@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from .coros_connection import APPROVED_OPERATION_TOOLS, McpOperation, invoke_coros_operation
+from .coros_detail import detail_summary
 from .coros_history import persist_history
 from .coros_quota import CorosCommandError as CorosCommandError
 from .coros_quota import CorosFitQuotaExceeded as CorosFitQuotaExceeded
@@ -381,6 +382,12 @@ class CorosCommands:
             return None, schema, provenance
         if tool == _HISTORY:
             return response, schema, provenance
+        if tool == _DETAIL:
+            if isinstance(response, dict) and response.get('isError'):
+                raise CorosToolError(
+                    'COROS tool returned an error; private response review required'
+                )
+            return detail_summary(response), schema, provenance
         return _extract_response(response), schema, provenance
 
     def history(
@@ -423,9 +430,11 @@ class CorosCommands:
     def detail(self) -> dict[str, Any]:
         with _LOCK, self._writer_lock():
             pair = self._selected()
-            response, schema, raw_provenance = self._call(_DETAIL, pair)
-            provenance = raw_provenance
-            return {"source": pair, "provenance": provenance}
+            summary, _, provenance = self._call(_DETAIL, pair)
+            result = {"source": pair, "provenance": provenance}
+            if summary:
+                result["summary"] = summary
+            return result
 
     def laps(self) -> dict[str, Any]:
         with _LOCK, self._writer_lock():

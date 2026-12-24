@@ -281,6 +281,15 @@ and drains oldest-due FIT jobs, including work outside that window. `coros drain
 skips history. Manual sync and drain accept `--max-attempts` (1–10, default 5).
 Reports separate history coverage from FIT progress; no response proves that the
 window is complete. Scheduling remains disabled unless explicitly enabled.
+
+`coaching coros activity` retains the exact provider response privately and
+includes its provenance. When it recognizes a COROS detail report, it also shows
+an optional `summary` with average cadence (steps/min), power (W), stride length
+(m), and COROS training load and aerobic/anaerobic training effect scores.
+Unrecognized or ambiguous fields are omitted. This is supplemental provider data,
+not a replacement for history or FIT; the command does not update those records.
+Treat the command output as private activity data.
+
 Strava activity queries take either, both, or neither UTC date bound (inclusive).
 `--limit` caps the total results (1–50, default 10), even with `--pages` greater
 than 1. Queries have no 31-day cutoff. Explicit `strava sync` requires both dates,

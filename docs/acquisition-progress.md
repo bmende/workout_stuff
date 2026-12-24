@@ -549,9 +549,30 @@ policy; this checkpoint does not recalibrate those bands or establish match accu
 L1–L11 have synthetic executable coverage and this bounded saved-data workflow has
 been verified. This closes the acquisition-and-matching implementation audit with
 those qualifications, not every manual fidelity scenario or the original container
-milestone. COROS detail output remains opaque/unmapped in saved evidence; full
-field-level combined analysis is beyond the summary-level review below. Scheduling
+milestone. COROS detail mapping was unresolved at this checkpoint; the subsequent detail
+inspection below establishes a bounded supplemental summary. Full field-level
+combined analysis is beyond the summary-level review below. Scheduling
 configuration was preserved, not enabled, disabled or independently deployed.
+
+## COROS detail supplement
+
+A subsequent bounded inspection resolved the saved detail format: the two retained
+responses were multiline display text, not structured measurement objects. Exact
+labels exposed average cadence (spm), average power (W), average stride length (m),
+training load, aerobic training effect and anaerobic training effect. The last
+three are labeled numeric COROS scores; no physical units or cross-provider
+comparability are inferred. These labels were not present in the retained history
+responses. FIT cadence/power samples are not assumed equivalent to these summaries.
+
+`coaching coros activity` now includes an optional allowlisted numeric summary
+beside the existing retained-response provenance. Parsing supports direct display
+text and a single MCP text block, including one JSON-string encoding. Duplicate,
+malformed and unsupported fields are omitted; provider prose is never echoed by
+this summary. Saved originals are unchanged. This is not normalized detail
+acquisition, a match input or a replacement for FIT review. No new provider call
+was needed. Current SDK wrapper support is covered synthetically, not claimed as
+a fresh live detail observation. Verification: 926 passed, two environment skips;
+independent review found only import formatting issues, which were corrected.
 
 ## Confirmed-source review and summary timing
 

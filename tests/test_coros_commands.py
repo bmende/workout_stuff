@@ -131,6 +131,28 @@ def test_raw_provenance_is_private_and_response_resource_is_not_fetched_or_retur
     assert saved["schema"] == TOOLS[-1]["inputSchema"]
 
 
+def test_detail_returns_numeric_summary_and_private_provenance(commands, tmp_path):
+    service, _, _ = commands
+    service.history(date(2025, 1, 1), date(2025, 1, 2))
+    service.select('known', 0)
+    response = {
+        'content': [{'type': 'text', 'text': json.dumps(
+            'Average Power: 175 W\nTraining Load: 0\nNotes: synthetic private text'
+        )}],
+        'structuredContent': None,
+        'isError': False,
+    }
+    service.invoke = lambda _: response
+
+    result = service.detail()
+
+    assert result['summary'] == {'average_power_w': 175, 'training_load': 0}
+    assert 'synthetic private text' not in json.dumps(result)
+    saved = tmp_path / result['provenance']['path']
+    assert saved.stat().st_mode & 0o777 == 0o600
+    assert json.loads(saved.read_text())['response'] == response
+
+
 def test_private_response_preserves_existing_json_encoding_policy(commands, tmp_path):
     import math
 
