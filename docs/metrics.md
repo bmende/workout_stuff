@@ -61,11 +61,18 @@ A Strava-stream review preserves raw payloads and metadata (`type`,
 all values are finite, nonnegative, and strictly increasing. Other series are
 paired by index only with compatible metadata and exactly equal lengths in the
 stream review. This is a local heuristic, not a Strava alignment guarantee. The
-[normalized matching path](acquisition-progress.md) uses a separate, stricter
-policy: distance-basis `time.data` is still in seconds, but supplies no aligned
-auxiliary series. Null,
-non-finite, out-of-range, unequal, duplicate, and non-monotonic samples are
-counted and named in limitation codes. No missing samples are inferred.
+normalized matching path uses a separate, stricter local policy
+(`normalized-evidence-v5`). `time.data` represents integer seconds for either
+basis and must be strictly increasing and within the activity's elapsed time.
+An auxiliary stream is paired with those offsets only when both streams come
+from the same verified keyed response, have valid metadata and equal lengths,
+explicitly agree on `series_type` (`time` or `distance`), and each reports
+`original_size` equal to its returned length. Resolutions must match, or both
+must be absent. This excludes pairs with metadata indicating downsampling, but
+Strava does not document a shared positional index; matching metadata cannot
+prove index correspondence or rule out resampling. Invalid auxiliary samples
+remain missing, and a rejected stream does not invalidate other streams that
+pass the checks. Neither path fills missing samples or bridges unknown gaps.
 
 The durable Strava queue retains detail and keyed stream evidence separately.
 It records missing or empty requested streams and does not promote responses into

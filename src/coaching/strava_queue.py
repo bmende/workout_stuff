@@ -4,7 +4,7 @@ import math
 import re
 import time
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from .strava import DEFAULT_ATTEMPTS, RequestBudget, StravaError
 from .strava_snapshots import append_fetch, fetch_time, metadata_bindings
@@ -15,6 +15,7 @@ STREAM_KEYS = (
 )
 MAX_JOB_ATTEMPTS = 5
 MAX_WINDOW_PAGES = 100
+_SUMMARY_PROJECTION = "strava-projected-summary-v2"
 # fromisoformat silently truncates excess fraction digits. Admit only exact UTC inputs.
 _START_DATE = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
@@ -67,7 +68,7 @@ def _fields(payload):
     for key in ("elapsed_time", "moving_time"):
         if key in payload and (type(payload[key]) is not int or not 0 <= payload[key] < 2**63):
             raise _invalid()
-    return sport, start, distance
+    return sport, start, distance, payload.get("elapsed_time") or None
 
 
 def _window(store, after, before, per_page, lane, *, reconcile=False):
@@ -104,22 +105,32 @@ def _save_page(store, window, payload, now):
     reversal = False
     for activity in payload:
         identifier = _identity(activity)
-        sport, start, distance = _fields(activity)
+        sport, start, distance, elapsed = _fields(activity)
+        end = None
         if start is not None:
             epoch = start.timestamp()
             if not window["after_epoch"] <= epoch <= window["before_epoch"]:
                 raise _invalid("activity_outside_window")
             reversal |= previous_start is not None and epoch > previous_start
             previous_start = epoch
+            if elapsed is not None:
+                try:
+                    end = (start + timedelta(seconds=elapsed)).isoformat()
+                except OverflowError:
+                    pass  # Elapsed is still valid even if the derived end is unrepresentable.
             start = start.isoformat()
-        decoded.append((identifier, sport, start, distance, activity))
+        decoded.append((identifier, sport, start, distance, elapsed, end, activity))
     with store.connection() as db:
         db.execute("BEGIN")
         repeated = False
-        for identifier, sport, start, distance, activity in decoded:
+        for identifier, sport, start, distance, elapsed, end, activity in decoded:
+            provenance = {"origin": "strava_queue"}
+            if end is not None:
+                provenance["ended_at_utc"] = "derived_from_start_date_plus_elapsed_time"
             source = store.upsert_source(
                 "strava", identifier, activity, sport=sport, started_at_utc=start,
-                distance_m=distance, connection=db,
+                distance_m=distance, elapsed_seconds=elapsed, ended_at_utc=end,
+                projection_version=_SUMMARY_PROJECTION, provenance=provenance, connection=db,
             )
             acquisition = db.execute(
                 """SELECT acquisition_id FROM current_components
@@ -261,7 +272,7 @@ def _acquire(client, store, job):
             fetched_at = fetch_time()
             if _identity(payload) != identifier:
                 raise _invalid("detail_identity_mismatch")
-            _, start, _ = _fields(payload)
+            _, start, _, _ = _fields(payload)
             provenance = {}
         else:
             with store.connection() as db:

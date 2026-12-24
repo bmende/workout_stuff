@@ -125,19 +125,20 @@ def _detail(row, provider):
     return Input(row["id"], None, row["matching_fingerprint"], data)
 
 
-def _input(db, source, provider):
+def _selected_normalized(db, source, provider):
+    """Return the selected acquisition, selection limitation, and its bounded evidence row."""
     schema12 = enabled(db)
     # COROS can select a previously retained acquisition after a successful refresh.
     # Look up normalized evidence by that selection, not by acquisition recency.
     ref, reason = head(db, source, provider, schema12=schema12)
     if reason is not None:
-        ref = None
+        return ref, reason, None
     restriction = 'strava_snapshot_id' if provider == 'strava' else 'coros_fit_acquisition_id'
     if schema12 and ref is not None:
         work = db.execute('SELECT input_id,evidence_state FROM match_work WHERE source_id=?',
                           (source,)).fetchone()
         if work is not None and work[0] == ref and work[1] not in ('pending', 'detailed'):
-            ref = None
+            return ref, 'normalized_input_unavailable', None
     row = db.execute(
         f"""SELECT id, rules_version, matching_fingerprint,
                    CASE WHEN length(CAST(evidence_json AS BLOB)) <= ? THEN evidence_json END payload
@@ -145,26 +146,33 @@ def _input(db, source, provider):
             ORDER BY id DESC LIMIT 1""",
         (MAX_EVIDENCE_BYTES, source, ref),
     ).fetchone()
-    if row is not None and (detail := _detail(row, provider)) is not None:
-        return detail
+    return ref, None, row
+
+
+def _selected_summary(db, source):
     summary = db.execute(
         """SELECT a.id, CASE WHEN length(CAST(a.evidence_json AS BLOB)) <= 4096
                              THEN a.evidence_json END AS payload,
-                  a.evidence_schema_version
-           FROM current_components c JOIN component_acquisitions a ON a.id=c.acquisition_id
+                  a.evidence_schema_version, a.matching_fingerprint, a.component
+           FROM current_components c JOIN component_acquisitions a
+             ON a.id=c.acquisition_id AND a.source_record_id=c.source_record_id
+             AND a.component=c.component
            WHERE c.source_record_id=? AND c.component='summary' AND a.status='success'
            """, (source,),
     ).fetchone()
     if summary is None:
         summary = db.execute(
             """SELECT id, CASE WHEN length(CAST(evidence_json AS BLOB)) <= 4096
-                                 THEN evidence_json END AS payload, evidence_schema_version
+                                 THEN evidence_json END AS payload, evidence_schema_version,
+                      matching_fingerprint, component
                FROM component_acquisitions
                WHERE source_record_id=? AND component='legacy_summary' AND status='evidence_only'
                ORDER BY id DESC LIMIT 1""", (source,),
         ).fetchone()
-    evidence = (_object(summary["payload"])
-                if summary is not None and summary["evidence_schema_version"] == 1 else {})
+    return summary
+
+
+def _summary_data(evidence, provider):
     # COROS history codes are identity, not FIT session measurements. Do not map them.
     sport = evidence.get("sport")
     if provider == "strava" and isinstance(sport, str):
@@ -178,11 +186,21 @@ def _input(db, source, provider):
         subtype = explicit_subtype
     elif explicit_subtype == "e_bike":
         subtype = "ebike"
-    data = _metadata(_timestamp(evidence.get("started_at_utc")),
+    return _metadata(_timestamp(evidence.get("started_at_utc")),
                      _timestamp(evidence.get("ended_at_utc")),
                      _number(evidence.get("elapsed_seconds")),
                      _number(evidence.get("timer_seconds")),
                      _number(evidence.get("distance_m")), sport, subtype)
+
+
+def _input(db, source, provider):
+    _, _, row = _selected_normalized(db, source, provider)
+    if row is not None and (detail := _detail(row, provider)) is not None:
+        return detail
+    summary = _selected_summary(db, source)
+    evidence = (_object(summary["payload"])
+                if summary is not None and summary["evidence_schema_version"] == 1 else {})
+    data = _summary_data(evidence, provider)
     limitations = ["normalized_evidence_unusable" if row is not None else "no_normalized_evidence"]
     if summary is None or not evidence:
         limitations.append("no_projected_metadata")

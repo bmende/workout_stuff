@@ -14,7 +14,7 @@ from coaching.cli import main
 from coaching.evidence_service import build_evidence, reprocess_strava
 from coaching.match_service import _input
 from coaching.match_work import drain_matching
-from coaching.normalized_evidence import EvidenceError
+from coaching.normalized_evidence import RULES_VERSION, EvidenceError, normalize_strava
 from coaching.storage import Store
 from coaching.strava_commands import reset_strava_components
 
@@ -28,7 +28,8 @@ def _rows(store, sql):
 def legacy(tmp_path, request):
     instance = Store(tmp_path / 'coaching.sqlite3')
     summary, detail, streams = payloads()
-    streams['time']['series_type'] = 'distance'
+    for candidate in streams.values():
+        candidate['series_type'] = 'distance'
     streams['time']['data'][-1] = getattr(request, 'param', 25)
     with MonkeyPatch.context() as patch:
         patch.setattr(storage, 'SCHEMA_VERSION', 13)
@@ -84,9 +85,17 @@ def test_cli_replays_schema_13_without_network_or_history_mutation(legacy, monke
         instance, "SELECT raw_json FROM component_acquisitions WHERE component='streams'")
     assert json.loads(retained_raw) == streams
     evidence = build_evidence(instance, source, strava_snapshot_id=current['id'])
-    assert evidence.rules_version == 'normalized-evidence-v4'
-    assert 'distance_alignment_unverified' in evidence.limitations
+    assert evidence.rules_version == RULES_VERSION == 'normalized-evidence-v5'
+    with instance.connection() as db:
+        selected = _input(db, source, 'strava')
+        assert selected.normalized == evidence.id
+        assert selected.data['distance_series_m'] == streams['distance']['data']
+        assert selected.data['hr_series_bpm'] == streams['heartrate']['data']
+        assert selected.data['state_intervals'][1] == [4, 5, 'active']
     assert reprocess_strava(instance, [source])[0]['status'] == 'already_current'
+    assert build_evidence(instance, source, strava_snapshot_id=current['id']) == evidence
+    assert _rows(instance, 'SELECT count(*) FROM strava_coherent_snapshots') == [(1,)]
+    assert _rows(instance, 'SELECT count(*) FROM normalized_evidence_versions') == [(1,)]
 
 
 def _refresh_metadata(instance, source, role, **changes):
@@ -207,7 +216,10 @@ def test_new_distance_basis_fetch_can_make_a_snapshot_without_replay(store):
     summary, detail, streams = payloads()
     streams['time']['series_type'] = 'distance'
     source = store.upsert_source('strava', '123', summary)
-    assert snapshot(store, source, summary, detail, streams)
+    ref = snapshot(store, source, summary, detail, streams)
+    evidence = build_evidence(store, source, strava_snapshot_id=ref)
+    assert {'unaligned_distance_stream', 'unaligned_heartrate_stream',
+            'unaligned_moving_stream'} <= set(evidence.limitations)
     endpoint_sql = "SELECT time_end_seconds FROM strava_fetches WHERE component='streams'"
     assert _rows(store, endpoint_sql) == [(25,)]
     assert _rows(store, 'SELECT derivation_version FROM strava_coherent_snapshots') == [(None,)]
@@ -226,20 +238,67 @@ def test_replay_selection_is_explicit_and_bounded(store, selection):
         reprocess_strava(store, selection)
 
 
-def test_unchanged_time_basis_matching_fingerprint_but_v3_no_longer_current(store):
+@pytest.mark.parametrize('basis', ['time', 'distance'])
+def test_v4_history_preserved_and_v5_selected_after_offline_reconcile(store, monkeypatch, basis):
     summary, detail, streams = payloads()
+    for candidate in streams.values():
+        candidate['series_type'] = basis
     source = store.upsert_source('strava', '123', summary)
     ref = snapshot(store, source, summary, detail, streams)
-    with MonkeyPatch.context() as patch:
-        patch.setattr('coaching.evidence_service.RULES_VERSION', 'normalized-evidence-v3')
+
+    def normalize_v4(summary, detail, streams, **anchors):
+        # Reproduce v4's distance-basis exclusion for these otherwise valid streams.
+        if basis == 'time':
+            return normalize_strava(summary, detail, streams, **anchors)
+        mixed = {key: {**value, 'series_type': 'time'} for key, value in streams.items()}
+        mixed['time'] = streams['time']
+        report = normalize_strava(summary, detail, mixed, **anchors)
+        limits = set(report['limitations'])
+        for key in ('distance', 'heartrate', 'moving'):
+            limits.remove(f'unaligned_{key}_stream')
+            limits.add(f'{key}_alignment_unverified')
+        report['limitations'] = sorted(limits)
+        return report
+
+    def no_network(*args, **kwargs):
+        pytest.fail('network access during local evidence reconciliation')
+
+    monkeypatch.setattr(socket.socket, 'connect', no_network)
+    versions_sql = 'SELECT * FROM normalized_evidence_versions ORDER BY id'
+    snapshot_sql = 'SELECT * FROM strava_coherent_snapshots ORDER BY id'
+    fetch_sql = 'SELECT * FROM strava_fetches ORDER BY id'
+    raw_sql = 'SELECT * FROM component_acquisitions ORDER BY id'
+    with monkeypatch.context() as patch:
+        patch.setattr('coaching.evidence_service.RULES_VERSION', 'normalized-evidence-v4')
+        patch.setattr('coaching.match_service.NORMALIZATION_RULES', 'normalized-evidence-v4')
+        patch.setattr('coaching.evidence_service.normalize_strava', normalize_v4)
+        assert drain_matching(store)['evidence'] == {'detailed': 1}
         old = build_evidence(store, source, strava_snapshot_id=ref)
+        with store.connection() as db:
+            selected = _input(db, source, 'strava')
+            assert selected.normalized == old.id
+            assert (selected.data['distance_series_m'] is None) == (basis == 'distance')
+    historical = _rows(store, versions_sql)
+    originals = {sql: _rows(store, sql) for sql in (snapshot_sql, fetch_sql, raw_sql)}
     with store.connection() as db:
         stale = _input(db, source, 'strava')
         assert 'normalized_evidence_unusable' in stale.limitations
         assert not stale.data['time_s']
+    assert reprocess_strava(store, [source]) == [
+        dict(source_id=source, status='already_current', snapshot_id=ref)]
+    assert _rows(store, versions_sql) == historical
+
+    assert drain_matching(store, reconcile=True)['evidence'] == {'detailed': 1}
     new = build_evidence(store, source, strava_snapshot_id=ref)
-    assert new.id != old.id and new.fingerprint == old.fingerprint
+    assert new.id != old.id
+    assert (new.fingerprint == old.fingerprint) == (basis == 'time')
     with store.connection() as db:
-        assert _input(db, source, 'strava').normalized == new.id
+        selected = _input(db, source, 'strava')
+        assert selected.normalized == new.id
+        assert selected.data['distance_series_m'] == streams['distance']['data']
+    assert drain_matching(store, reconcile=True)['evidence'] == {'detailed': 1}
+    assert build_evidence(store, source, strava_snapshot_id=ref) == new
+    assert _rows(store, versions_sql)[:1] == historical
     assert _rows(store, 'SELECT rules_version FROM normalized_evidence_versions ORDER BY id') == [
-        ('normalized-evidence-v3',), ('normalized-evidence-v4',)]
+        ('normalized-evidence-v4',), (RULES_VERSION,)]
+    assert {sql: _rows(store, sql) for sql in originals} == originals

@@ -1,4 +1,4 @@
-"""Pure offline evidence normalization, without any matching or alignment decisions."""
+"""Pure offline evidence normalization, without deciding matches between activities."""
 
 from bisect import bisect_right
 from datetime import datetime, timedelta
@@ -8,7 +8,7 @@ from math import isfinite
 from .acquisition_storage import json_text
 from .fit import MAX_INTERVAL_SECONDS, _timer_boundaries, _utc_timestamp
 
-RULES_VERSION = "normalized-evidence-v4"
+RULES_VERSION = "normalized-evidence-v5"
 MAX_POINTS = 200_000
 _STREAM_UNITS = {"time": "s", "distance": "m", "heartrate": "bpm", "moving": "bool"}
 _STRAVA_SPORTS = {
@@ -229,10 +229,8 @@ def normalize_strava(summary, detail, streams, *, start, elapsed):
         candidate = _stream(streams, key, limitations)
         if candidate is None:
             continue
-        if time_stream is not None and time_stream["series_type"] == "distance":
-            limitations.add(f"{key}_alignment_unverified")
-            continue
-        # Time-basis-only local policy, not proof of a shared, unsampled index.
+        # Local heuristic for either basis in this keyed response. Full-length
+        # metadata does not prove the streams share sample indexes.
         if (not times or candidate["series_type"] != time_stream["series_type"]
                 or len(candidate["data"]) != len(times)
                 or time_stream.get("original_size") != len(times)

@@ -189,11 +189,19 @@ def _normalize_series(value: object) -> dict:
     }
 
 
-def projected_evidence(sport: object, started_at_utc: object, distance_m: object) -> dict:
-    """Conservatively project existing summary columns without reinterpreting opaque raw data."""
+def projected_evidence(
+    sport: object,
+    started_at_utc: object,
+    distance_m: object,
+    *,
+    elapsed_seconds: object = None,
+    ended_at_utc: object = None,
+) -> dict:
+    """Conservatively project explicit summary inputs without interpreting opaque raw data."""
     evidence = {}
     for key, value in (
         ("sport", sport), ("started_at_utc", started_at_utc), ("distance_m", distance_m),
+        ("elapsed_seconds", elapsed_seconds), ("ended_at_utc", ended_at_utc),
     ):
         try:
             evidence.update(normalize_evidence({key: value}))

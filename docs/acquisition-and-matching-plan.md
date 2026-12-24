@@ -321,21 +321,24 @@ terminal controls. Preserve intentionally raw query interfaces separately.
 - L2 Files/crash recovery: `test_source_file_relation_rejects_missing_or_tampered_fit`,
   `test_acquisition_recovers_orphan_bytes`,
   `test_manual_and_queued_fit_share_verified_completion` (stale marker, repeated bytes).
-- L3 Discovery: `test_sync_resumes_truncated_window`,
-  `test_discovery_equal_timestamps_do_not_skip_records`,
-  `test_unprovable_discovery_progress_remains_partial`.
-- L4 Backlog/fairness: `test_queue_drains_aged_out_jobs_after_restart`,
-  `test_discovery_failure_does_not_discard_due_work`,
-  `test_capped_discovery_does_not_starve_due_details`.
+- L3 Discovery: `test_sync_resumes_truncated_window_with_equal_starts`,
+  `test_unprovable_discovery_progress_remains_partial`
+  (`tests/test_strava_queue_discovery.py`).
+- L4 Backlog/fairness: `test_aged_jobs_drain_before_and_after_empty_or_failed_discovery`,
+  `test_reserve_and_unused_discovery_budget_go_to_aged_jobs`
+  (`tests/test_strava_queue_discovery.py`). Authentication and provider cooldowns
+  intentionally stop acquisition; discovery failure does not imply bypassing those stops.
 - L5 Components/refresh/budgets: `test_strava_sync_persists_summary_detail_and_nine_streams`,
-  `test_component_failures_and_unchanged_rerun_are_independent`,
+  `test_independent_failure_nine_keys_and_unchanged_rerun`,
   `test_refresh_preserves_last_good_versions_and_invalidates_changed_anchor`,
   `test_last_quota_response_is_saved_then_cooldown_blocks_resume`,
   `test_acquisition_distinguishes_blocked_unavailable_and_exhausted`,
-  `test_batch_budget_defers_without_false_completion`.
-- L6 Alignment: `test_alignment_excludes_pauses_and_mismatched_series`,
-  `test_matching_preserves_nonzero_time_offset`,
-  `test_distance_reset_and_multiple_fit_sessions_are_not_silently_combined`.
+  `test_remaining_sample_budget_defers_job_until_fresh_run`.
+- L6 Alignment: `test_alignment_excludes_pauses_and_mismatched_series_and_preserves_offset`
+  (`tests/test_match_suggestions.py`), stream metadata/reset tests in
+  `tests/test_normalized_strava_evidence.py`, and
+  `test_multiple_sessions_do_not_form_a_single_timeline`
+  (`tests/test_normalized_fit_evidence.py`).
 - L7 Evidence/eligibility: `test_detailed_evidence_distinguishes_similar_summaries`,
   `test_missing_evidence_is_not_contradiction`,
   `test_multiple_strong_candidates_remain_ambiguous`,
@@ -353,7 +356,7 @@ terminal controls. Preserve intentionally raw query interfaces separately.
   `test_primary_unlink_requires_explicit_replacement`,
   `test_linked_sources_count_once_with_unknown_distance_reported`,
   `test_standalone_canonical_keeps_counting_status`.
-- L11 Output: `test_match_cli_redacts_private_output`,
+- L11 Output: `test_limits_malformed_input_and_match_cli_redacts_private_output`,
   `test_match_cli_escapes_terminal_controls`,
   `test_sync_status_errors_redact_malformed_sensitive_provider_data`,
   existing explicitly raw query compatibility tests.

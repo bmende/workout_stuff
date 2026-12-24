@@ -495,6 +495,52 @@ sparse or weak evidence and ineligible results. Bands are heuristics, not probab
 There is no GPS or power scoring. Inputs above 24,000 points, 4 MB of normalized JSON,
 or seven days of duration are not compared as detailed evidence.
 
+## Retained-data compatibility verification
+
+The Strava time-sampling interpretation and strict-first Garmin compatibility
+changes were verified against retained responses without refetching them. The
+subsequent COROS replay implementation adds schema 15: a saved embedded FIT can
+complete an eligible unfinished acquisition while preserving the original fetch
+time and recording a separate processing timestamp. New requests have independent
+observation identities; replay and recovery reject superseded observations and
+malformed provenance. Legacy responses retain their original bytes and are
+identified explicitly as legacy evidence rather than assigned a new observation.
+
+The bounded private verification made and integrity-checked a SQLite backup under
+the shared writer lock before migration from schema 14 to 15. One retained COROS
+FIT was accepted using compatibility decoding, and local matching processed four
+work items and four assessments without errors. Exact protected-state comparisons
+found no changes to links, decisions, canonical ownership, scheduler state, quota,
+or acquisition attempts. No provider request was made. Compatibility exclusions
+and incomplete HR/timer evidence remain explicit limitations; successful replay
+is not a claim of complete fidelity or a strong match. Strava auxiliary alignment
+and the usefulness of current suggestions remain separate verification tasks.
+
+Automated verification at this checkpoint: 846 passed; container execution and a
+wrong-owner fixture were skipped because the environment could not support them.
+This does not close the full acquisition-and-matching acceptance checklist.
+
+## Confirmed-source review and summary timing
+
+`coaching review-activity ACTIVITY_ID` reads an active canonical activity's exact
+frozen summary and field provenance alongside current selected evidence from its
+explicitly confirmed source links. Complementary end, elapsed, moving and timer
+observations remain separately attributed, with conflicts shown rather than
+silently replacing canonical values. Moving duration and FIT timer duration are
+not interchangeable. Selected input references and missing/unsupported evidence
+are explicit. This first slice is summary-level: it does not union samples,
+automatically confirm a suggestion, or claim complete combined FIT/stream analysis.
+The command uses one read-only transaction and does not initialize or migrate a
+store. Historical canonical values and current source observations may differ.
+
+New Strava queued summary acquisitions project valid positive elapsed seconds and,
+when representable, an end derived from UTC start plus elapsed time. This supplies
+metadata-only matching without requiring stream traces. The derived end is marked
+in acquisition provenance, and the Strava projection version changes without
+rewriting old acquisitions. Existing retained summaries are not silently upgraded;
+COROS identity-only history does not acquire fabricated timing. These changes do
+not alter the matcher's confidence thresholds: sparse evidence remains provisional.
+
 ## Schema 9: offline normalized evidence
 
 After an explicit `Store.migrate()`, local code can call
@@ -521,16 +567,18 @@ Normalization and retained replay reject a missing, null, or unknown time basis.
 Raw snapshot creation still tolerates an omitted basis for compatibility. The
 original metadata is retained unchanged.
 
-Neither the stream models nor the [Get Activity Streams contract](https://developers.strava.com/swagger/swagger.json)
+Neither the stream models nor the [Get Activity Streams contract](https://developers.strava.com/docs/reference/#api-Streams-getActivityStreams)
 promises that separate keys share an index, or that `original_size` equal to returned
-length proves there was no resampling. Our existing **time-basis-only** alignment policy
-is a local heuristic: both streams must explicitly use `time`, come from one keyed
-response, have equal lengths and report `original_size` equal to the returned length.
-Resolution must also match (it may be absent on both). With a distance-basis time stream,
-otherwise eligible auxiliary streams are excluded with `*_alignment_unverified`
-limitations, even when sizes and resolution match. No gap is filled. Generic Strava
-rides or runs without a trainer flag have unknown subtype; explicit virtual and e-bike
-sport types retain their subtype.
+length proves there was no resampling. The `normalized-evidence-v5` alignment policy is
+a local heuristic applied identically to both sampling bases: both streams must
+explicitly use the same recognized basis (`time` or `distance`), come from one verified
+keyed response, have equal lengths and report `original_size` equal to returned length.
+Resolution must also match (it may be absent on both). Validating these conditions is
+not proof of shared sample indexes; this residual uncertainty applies to either basis.
+Each auxiliary is checked independently and invalid metadata remains excluded. No gap
+is filled. Version 4 remains immutable history; rebuilding under v5 is local and does
+not refetch streams. Generic Strava rides or runs without a trainer flag have unknown
+subtype; explicit virtual and e-bike sport types retain their subtype.
 
 For a retained streams fetch with a legacy NULL endpoint, run
 `coaching evidence reprocess-strava SOURCE_ID [SOURCE_ID ...]` with 1–20 distinct local

@@ -5,6 +5,7 @@ import json
 import sys
 from sqlite3 import Error as SQLiteError
 
+from .activity_review import review_activity
 from .config import Settings
 from .evidence_service import build_evidence, reprocess_strava
 from .fit_decode import COMPAT_LIMITATION, compat_parser, strict_parser
@@ -51,6 +52,10 @@ def _token(value):
 
 
 def add_arguments(sub):
+    activity = sub.add_parser("review-activity", help="review a local canonical activity")
+    activity.error = _LocalParser.error.__get__(activity)
+    activity.add_argument("id", type=_local_id, metavar="ACTIVITY_ID")
+
     matches = sub.add_parser("matches", help="assess or review local match suggestions")
     matches.error = _LocalParser.error.__get__(matches)
     actions = matches.add_subparsers(dest="match_action", required=True, parser_class=_LocalParser)
@@ -103,7 +108,9 @@ def run(args):
         settings = Settings.from_environment(load_provider_credentials=False)
         store = Store(args.data_dir.expanduser() / settings.database_path.name
                       if args.data_dir else settings.database_path)
-        if args.command == "evidence" and args.evidence_action == "reprocess-strava":
+        if args.command == "review-activity":
+            output = review_activity(store, args.id)
+        elif args.command == "evidence" and args.evidence_action == "reprocess-strava":
             output = reprocess_strava(store, args.sources, migrate=True)
         elif args.command == "evidence":
             result = build_evidence(store, args.source, strava_snapshot_id=args.strava_snapshot,
@@ -131,7 +138,8 @@ def run(args):
             output = show(store, args.id)
         else:
             output = review(store, args.match_action, args.id, option=args.option, apply=args.apply)
-        print(json.dumps(output, ensure_ascii=True, allow_nan=False))
+        print(json.dumps(output, ensure_ascii=True, allow_nan=False,
+                         sort_keys=args.command == "review-activity"))
         return 0
     except MatchError as exc:
         # MatchError messages are fixed, local diagnostics without interpolated inputs.

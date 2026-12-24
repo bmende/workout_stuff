@@ -96,12 +96,14 @@ def utc_now() -> str:
     return datetime.now(UTC).isoformat()
 
 
-def _secure_database_path(path: Path) -> None:
+def _secure_database_path(path: Path, *, create: bool = True) -> None:
     """Ensure the database and its parent are private before SQLite can open them."""
     parent = path.parent
     try:
         parent_info = parent.lstat()
     except FileNotFoundError:
+        if not create:
+            raise
         parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         parent_info = parent.lstat()
     uid = getattr(os, "getuid", lambda: parent_info.st_uid)()
@@ -115,6 +117,8 @@ def _secure_database_path(path: Path) -> None:
     try:
         info = path.lstat()
     except FileNotFoundError:
+        if not create:
+            raise
         flags = os.O_RDWR | os.O_CREAT | os.O_EXCL
         if hasattr(os, "O_NOFOLLOW"):
             flags |= os.O_NOFOLLOW
@@ -196,6 +200,18 @@ class Store:
         finally:
             connection.close()
 
+    @contextmanager
+    def read_connection(self) -> Iterator[sqlite3.Connection]:
+        """Read one consistent snapshot without creating or migrating the database."""
+        _secure_database_path(self.path, create=False)
+        connection = sqlite3.connect(self.path.absolute().as_uri() + "?mode=ro", uri=True)
+        try:
+            connection.row_factory = sqlite3.Row
+            connection.execute("BEGIN")
+            yield connection
+        finally:
+            connection.close()
+
     def upsert_source(
         self,
         provider: str,
@@ -205,11 +221,15 @@ class Store:
         sport: str | None = None,
         started_at_utc: str | None = None,
         distance_m: float | None = None,
+        elapsed_seconds: int | None = None,
+        ended_at_utc: str | None = None,
+        projection_version: str = SUMMARY_VERSION,
         connection: sqlite3.Connection | None = None,
         provenance: dict | None = None,
     ) -> int:
         """Record summary history and maintain the legacy source projection.
 
+        Elapsed and end are explicit evidence inputs, not legacy source columns.
         Conflicting COROS observations are stored but do not replace the projection.
         When supplied, the Store connection is committed or rolled back by the caller.
         """
@@ -217,7 +237,9 @@ class Store:
             with self.connection() as db:
                 return self.upsert_source(
                     provider, external_id, payload, sport=sport, started_at_utc=started_at_utc,
-                    distance_m=distance_m, connection=db, provenance=provenance,
+                    distance_m=distance_m, elapsed_seconds=elapsed_seconds,
+                    ended_at_utc=ended_at_utc, projection_version=projection_version,
+                    connection=db, provenance=provenance,
                 )
         db = connection
         external_id = str(external_id)
@@ -237,9 +259,12 @@ class Store:
             ).fetchone()[0]
             result = record_component(
                 db, source_id, "summary", payload,
-                matching_inputs=projected_evidence(sport, started_at_utc, distance_m),
-                fetched_at=fetched_at, parser_version=SUMMARY_VERSION,
-                normalizer_version=SUMMARY_VERSION,
+                matching_inputs=projected_evidence(
+                    sport, started_at_utc, distance_m,
+                    elapsed_seconds=elapsed_seconds, ended_at_utc=ended_at_utc,
+                ),
+                fetched_at=fetched_at, parser_version=projection_version,
+                normalizer_version=projection_version,
                 provenance=provenance or {"origin": "upsert_source"},
                 _compatibility_summary=True, _projected_sport=sport,
             )

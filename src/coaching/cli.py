@@ -490,7 +490,7 @@ def _review_fit_command(args) -> int:
 def main(argv: list[str] | None = None) -> int:
     command_parser = parser()
     args, extras = command_parser.parse_known_args(argv)
-    if args.command in {"matches", "evidence"}:
+    if args.command in {"matches", "evidence", "review-activity"}:
         if extras:
             command_parser.error("invalid local review arguments (see --help)")
         return run_match_command(args)

@@ -225,6 +225,23 @@ attachments never change existing values. `unlink` needs no replacement when rem
 non-primary or the last source. See the [decision and lifecycle guide](docs/acquisition-progress.md#schema-11-guarded-match-decisions-and-canonical-lifecycle)
 for stale previews, rejection history, and totals.
 
+## Review a canonical activity
+
+```sh
+coaching review-activity ACTIVITY_ID
+```
+
+Use the local canonical activity ID in an existing, migrated store. The JSON keeps
+its saved summary and per-field provenance separate from observations made from
+explicitly linked sources. It shows each source's selected local evidence and any
+comparable disagreements without changing the canonical summary. Strava moving time,
+COROS FIT timer time, and projected timer values of unverified meaning are not
+interchangeable. Missing values are not filled in. Standalone activities can have no
+primary or linked sources; inactive activities are not reviewable.
+
+The report can change as selected local evidence changes. It does not merge samples,
+fetch data, load provider credentials, normalize evidence, or change any links.
+
 ## Current commands
 
 ```bash
