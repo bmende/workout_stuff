@@ -6,7 +6,7 @@ import sys
 from sqlite3 import Error as SQLiteError
 
 from .config import Settings
-from .evidence_service import build_evidence
+from .evidence_service import build_evidence, reprocess_strava
 from .match_decisions import review, valid_token
 from .match_output import current_listing, listing, show
 from .match_service import MAX_CANDIDATES, MatchError, _id, assess
@@ -74,6 +74,9 @@ def add_arguments(sub):
     choice = build.add_mutually_exclusive_group(required=True)
     choice.add_argument("--strava-snapshot", type=_local_id, metavar="SNAPSHOT_ID")
     choice.add_argument("--coros-fit-acquisition", type=_local_id, metavar="ACQUISITION_ID")
+    replay = actions.add_parser("reprocess-strava", help="derive snapshots from retained responses")
+    replay.add_argument("sources", nargs="+", type=_local_id, metavar="SOURCE_ID",
+                        help="1–20 distinct local Strava source IDs")
 
 
 def run(args):
@@ -81,7 +84,9 @@ def run(args):
         settings = Settings.from_environment(load_provider_credentials=False)
         store = Store(args.data_dir.expanduser() / settings.database_path.name
                       if args.data_dir else settings.database_path)
-        if args.command == "evidence":
+        if args.command == "evidence" and args.evidence_action == "reprocess-strava":
+            output = reprocess_strava(store, args.sources, migrate=True)
+        elif args.command == "evidence":
             result = build_evidence(store, args.source, strava_snapshot_id=args.strava_snapshot,
                                     coros_fit_acquisition_id=args.coros_fit_acquisition,
                                     migrate=True)

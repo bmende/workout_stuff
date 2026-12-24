@@ -8,7 +8,7 @@ from math import isfinite
 from .acquisition_storage import json_text
 from .fit import MAX_INTERVAL_SECONDS, _timer_boundaries, _utc_timestamp
 
-RULES_VERSION = "normalized-evidence-v3"
+RULES_VERSION = "normalized-evidence-v4"
 MAX_POINTS = 200_000
 _STREAM_UNITS = {"time": "s", "distance": "m", "heartrate": "bpm", "moving": "bool"}
 _STRAVA_SPORTS = {
@@ -189,7 +189,7 @@ def _stream(streams, key, limitations):
     if isinstance(data, list) and len(data) > MAX_POINTS:
         raise EvidenceError("Strava evidence sample budget exceeded")
     if (not isinstance(data, list) or not data or value.get("type", key) != key
-            or value.get("series_type") != "time"
+            or value.get("series_type") not in ("time", "distance")
             or value.get("units", _STREAM_UNITS[key]) != _STREAM_UNITS[key]
             or ("resolution" in value and value["resolution"] not in ("low", "medium", "high"))
             or ("original_size" in value and (type(value["original_size"]) is not int
@@ -229,8 +229,12 @@ def normalize_strava(summary, detail, streams, *, start, elapsed):
         candidate = _stream(streams, key, limitations)
         if candidate is None:
             continue
-        # Equal lengths alone are not proof of a shared, unsampled index.
-        if (not times or len(candidate["data"]) != len(times)
+        if time_stream is not None and time_stream["series_type"] == "distance":
+            limitations.add(f"{key}_alignment_unverified")
+            continue
+        # Time-basis-only local policy, not proof of a shared, unsampled index.
+        if (not times or candidate["series_type"] != time_stream["series_type"]
+                or len(candidate["data"]) != len(times)
                 or time_stream.get("original_size") != len(times)
                 or candidate.get("original_size") != len(times)
                 or time_stream.get("resolution") != candidate.get("resolution")):

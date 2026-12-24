@@ -59,7 +59,11 @@ steps from revolutions.
 A Strava-stream review preserves raw payloads and metadata (`type`,
 `series_type`, `original_size`, resolution). The time series is usable only if
 all values are finite, nonnegative, and strictly increasing. Other series are
-aligned by index only with compatible metadata and exactly equal lengths. Null,
+paired by index only with compatible metadata and exactly equal lengths in the
+stream review. This is a local heuristic, not a Strava alignment guarantee. The
+[normalized matching path](acquisition-progress.md) uses a separate, stricter
+policy: distance-basis `time.data` is still in seconds, but supplies no aligned
+auxiliary series. Null,
 non-finite, out-of-range, unequal, duplicate, and non-monotonic samples are
 counted and named in limitation codes. No missing samples are inferred.
 

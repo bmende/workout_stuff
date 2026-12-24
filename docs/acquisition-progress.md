@@ -512,15 +512,40 @@ new row. The semantic fingerprint hashes normalized anchors, durations, sport/su
 state intervals and actual retained time, distance and HR series. It does not hash
 acquisition IDs, refresh times, titles, GPS, cadence, or power.
 
-The `normalized-evidence-v3` builder rechecks that each Strava metadata fetch has the
-correct role and agrees with the streams' actual binding on source, anchor, and anchor
-generation. Fetch IDs may differ after a refresh if those checks still pass. Acquisition
-coherence is not proof that auxiliary streams align: the builder requires an explicit
-time basis in one keyed response and a matching `original_size` equal to the actual
-length on both streams. Resolution must match when supplied (it may be absent on both).
-Without that evidence, the time axis may be retained, but the auxiliary stream is
-excluded. Generic Strava rides or runs without a trainer flag have unknown subtype;
-explicit virtual and e-bike sport types retain their subtype.
+The `normalized-evidence-v4` builder rechecks each Strava metadata fetch's role, source,
+anchor, and anchor generation against the streams' original bindings. Fetch IDs may
+differ after a refresh if those checks still pass. Strava's [stream models](https://developers.strava.com/swagger/stream.json)
+define `time.data` as integer seconds; `series_type` (`time` or `distance`) describes
+the sampling basis, not the units. Either explicit basis can supply the time axis.
+Normalization and retained replay reject a missing, null, or unknown time basis.
+Raw snapshot creation still tolerates an omitted basis for compatibility. The
+original metadata is retained unchanged.
+
+Neither the stream models nor the [Get Activity Streams contract](https://developers.strava.com/swagger/swagger.json)
+promises that separate keys share an index, or that `original_size` equal to returned
+length proves there was no resampling. Our existing **time-basis-only** alignment policy
+is a local heuristic: both streams must explicitly use `time`, come from one keyed
+response, have equal lengths and report `original_size` equal to the returned length.
+Resolution must also match (it may be absent on both). With a distance-basis time stream,
+otherwise eligible auxiliary streams are excluded with `*_alignment_unverified`
+limitations, even when sizes and resolution match. No gap is filled. Generic Strava
+rides or runs without a trainer flag have unknown subtype; explicit virtual and e-bike
+sport types retain their subtype.
+
+For a retained streams fetch with a legacy NULL endpoint, run
+`coaching evidence reprocess-strava SOURCE_ID [SOURCE_ID ...]` with 1–20 distinct local
+Strava source IDs. Schema 14 adds an immutable snapshot derivation referencing the
+original fetches. The command rechecks current heads, retained response SHA-256 values,
+identity, anchors and the original binding generations; it does not fetch or create a
+new acquisition, alter history, or clear provider invalidations. It reports a status and
+new or current snapshot ID (if any) for each local source. Derived snapshots queue local
+matching work; use `coaching matches drain` to process it. Later summary or detail
+refreshes with unchanged anchors can carry the verified endpoint into a new snapshot
+without another replay, but only for the exact same retained streams fetch and original
+binding generations. The refresh rechecks the retained data and endpoint bounds; it
+cannot clear a streams invalidation or revive a binding after an anchor reverts.
+Older normalized evidence remains in history; `coaching matches reconcile` can rebuild
+existing inputs under v4.
 
 For COROS, the exact acquisition label and sport must agree with the current raw source
 and projected sport, bounded retained identity evidence, and legacy conflict checks.

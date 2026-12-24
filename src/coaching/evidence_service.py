@@ -1,10 +1,8 @@
 """Explicit single-input normalization using only private local acquisition storage."""
 
 import io
-import json
 from contextlib import ExitStack
 from dataclasses import dataclass
-from hashlib import sha256
 
 import fitdecode
 
@@ -24,13 +22,18 @@ from .normalized_evidence import (
     MAX_POINTS,
     RULES_VERSION,
     EvidenceError,
-    _utc,
     normalize_fit,
     normalize_strava,
 )
 from .sqlite_ids import next_positive_rowid_sql
+from .strava_snapshots import (
+    _snapshot,
+    _strava_inputs,
+    _verified_retained_endpoint,
+    last_good,
+    metadata_bindings,
+)
 
-MAX_JSON_BYTES = 16_000_000  # Per stored Strava component.
 MAX_FIT_FRAMES = 250_000  # Includes definitions and ignored messages.
 # fitdecode's default processor converts timestamp fields to UTC datetimes, without units.
 _FIT_FIELDS = {
@@ -52,72 +55,66 @@ class EvidenceVersion:
     limitations: tuple[str, ...]
 
 
-def _object(text):
-    try:
-        parsed = json.loads(text)
-        if isinstance(parsed, dict):
-            return parsed
-    except (ValueError, TypeError, RecursionError):
-        pass
-    raise EvidenceError("Invalid or oversized stored Strava evidence")
-
-
 def _strava(db, source_id, snapshot_id):
-    rows = db.execute(
-        """SELECT f.id, f.component, f.external_id, f.anchor_json, a.id AS acquisition_id,
-                  a.parser_version, a.raw_sha256, s.external_id AS source_external_id,
-                  f.anchor_generation, f.summary_fetch_id, f.detail_fetch_id,
-                  CASE WHEN length(CAST(a.raw_json AS BLOB)) <= ? THEN a.raw_json END AS payload
-           FROM strava_coherent_snapshots x
-           JOIN source_records s ON s.id=x.source_id AND s.provider='strava'
-           JOIN strava_fetches f ON f.source_id=x.source_id AND (
-               (f.component='summary' AND f.id=x.summary_fetch_id) OR
-               (f.component='detail' AND f.id=x.detail_fetch_id) OR
-               (f.component='streams' AND f.id=x.streams_fetch_id))
-           JOIN component_acquisitions a ON a.id=f.acquisition_id
-               AND a.source_record_id=x.source_id AND a.component=f.component
-               AND a.status='success'
-           WHERE x.source_id=? AND x.id=?""",
-        (MAX_JSON_BYTES, source_id, snapshot_id),
-    ).fetchall()
-    by_role = {row["component"]: row for row in rows}
-    if set(by_role) != {"summary", "detail", "streams"}:
+    fetch_ids = db.execute(
+        """SELECT summary_fetch_id, detail_fetch_id, streams_fetch_id
+           FROM strava_coherent_snapshots WHERE source_id=? AND id=?""",
+        (source_id, snapshot_id),
+    ).fetchone()
+    if fetch_ids is None:
         raise EvidenceError("Coherent Strava snapshot unavailable for this source")
-    payloads, refs = {}, {}
-    for role, row in by_role.items():
-        text = row["payload"]
-        if not isinstance(text, str) or sha256(text.encode()).hexdigest() != row["raw_sha256"]:
-            raise EvidenceError("Invalid or oversized stored Strava evidence")
-        payloads[role] = _object(text)
-        refs[role] = {"fetch_id": row["id"], "acquisition_id": row["acquisition_id"],
-                      "acquisition_parser": row["parser_version"]}
-        if row["external_id"] != row["source_external_id"]:
-            raise EvidenceError("Strava snapshot identity mismatch")
-    detail = payloads["detail"]
-    start = _utc(detail.get("start_date"))
-    elapsed = detail.get("elapsed_time")
-    for role in ("summary", "detail"):
-        raw, row = payloads[role], by_role[role]
-        identifier = raw.get("id")
-        anchor = [row["external_id"], start.isoformat() if start is not None else None, elapsed]
-        if (type(identifier) is not int or not 0 < identifier < 2**63
-                or str(identifier) != row["external_id"]
-                or _utc(raw.get("start_date")) != start or raw.get("elapsed_time") != elapsed
-                or row["anchor_json"] != json_text(anchor)):
-            raise EvidenceError("Strava snapshot identity or anchor mismatch")
-        bound = db.execute(
-            """SELECT external_id, anchor_json, anchor_generation FROM strava_fetches
-               WHERE id=? AND source_id=? AND component=?""",
-            (by_role["streams"][f"{role}_fetch_id"], source_id, role),
-        ).fetchone()
-        generation = row["anchor_generation"]
-        if (bound is None or type(generation) is not int or generation <= 0
-                or tuple(bound) != (row["external_id"], row["anchor_json"], generation)):
-            raise EvidenceError("Strava streams were bound to different metadata anchors")
-        refs[role]["stream_bound_fetch_id"] = by_role["streams"][f"{role}_fetch_id"]
-    evidence = normalize_strava(payloads["summary"], detail, payloads["streams"],
+    payloads, refs, start, elapsed = _strava_inputs(db, source_id, fetch_ids)
+    evidence = normalize_strava(payloads["summary"], payloads["detail"], payloads["streams"],
                                 start=start, elapsed=elapsed)
     return evidence, "strava-keyed-json-v1", {"fetches": refs}
+
+
+def _reprocess_strava_source(db, source_id):
+    current = db.execute(
+        "SELECT id FROM strava_current_coherent_snapshots WHERE source_id=?", (source_id,),
+    ).fetchone()
+    if current is not None:
+        return "already_current", current[0]
+    summary, detail = metadata_bindings(db, source_id)
+    streams = last_good(db, source_id, "streams")
+    if summary is None or detail is None or streams is None:
+        return "missing_heads", None
+    if streams["time_end_seconds"] is not None:
+        return "not_reprocessable", None
+    if not db.execute(
+        """SELECT 1 FROM current_components WHERE source_record_id=? AND component='summary'
+           AND acquisition_id=?""", (source_id, summary["acquisition_id"]),
+    ).fetchone():
+        return "incoherent_heads", None
+    fetch_ids = tuple(row["id"] for row in (summary, detail, streams))
+    try:
+        endpoint = _verified_retained_endpoint(db, source_id, fetch_ids)
+    except EvidenceError:
+        return "unverified_inputs", None
+    if endpoint is None:
+        return "invalid_time", None
+    snapshot_id = _snapshot(db, source_id, retained_endpoint=endpoint)
+    return ("derived", snapshot_id) if snapshot_id is not None else ("incoherent_heads", None)
+
+
+def reprocess_strava(store, source_ids, *, migrate=False):
+    """Derive snapshots from 1–20 explicit local current heads, never fetching from Strava."""
+    if (not isinstance(source_ids, (list, tuple)) or not 1 <= len(source_ids) <= 20
+            or any(type(i) is not int or not 0 < i < 2**63 for i in source_ids)
+            or len(set(source_ids)) != len(source_ids)):
+        raise EvidenceError("Select 1–20 distinct positive local Strava source IDs")
+    try:
+        with _migrated_namespace(store, migrate=migrate) as namespace, namespace.connection() as db:
+            if not db.execute("SELECT 1 FROM schema_migrations WHERE version=14").fetchone():
+                raise EvidenceError("Migrate the store to schema 14 before reprocessing Strava")
+            db.execute("BEGIN IMMEDIATE")
+            results = []
+            for source_id in source_ids:
+                status, snapshot_id = _reprocess_strava_source(db, source_id)
+                results.append(dict(source_id=source_id, status=status, snapshot_id=snapshot_id))
+            return results
+    except (LiveFitError, ProcessLocked):
+        raise EvidenceError("Local Strava evidence storage could not be verified") from None
 
 
 def _decode_fit(data):

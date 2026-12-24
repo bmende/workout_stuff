@@ -2,6 +2,36 @@ import pytest
 from _evidence_support import normalize, payloads, stream
 
 
+@pytest.mark.parametrize('aux_basis', ['distance', 'time'])
+def test_strava_distance_basis_time_is_seconds_without_aux_alignment(aux_basis):
+    summary, detail, streams = payloads()
+    streams['time'].update(series_type='distance', units='s')
+    for key in ('distance', 'heartrate', 'moving'):
+        streams[key]['series_type'] = aux_basis
+    report = normalize(summary, detail, streams)
+    assert report['matching']['time_s'] == [4, 5, 6, 7, 8, 24, 25]
+    assert report['matching']['distance_series_m'] is None
+    assert report['matching']['hr_series_bpm'] is None
+    assert report['matching']['state_intervals'] == [[0, 30, 'unknown']]
+    assert report['gaps']['time'] == [[0, 4, 'unobserved'], [8, 24, 'unobserved'],
+                                     [25, 30, 'unobserved']]
+    assert {f'{key}_alignment_unverified' for key in ('distance', 'heartrate', 'moving')} <= set(
+        report['limitations'])
+    assert streams['time']['series_type'] == 'distance'
+
+
+@pytest.mark.parametrize('metadata', [
+    {'series_type': None}, {'series_type': 'unknown'}, {'units': 'm'},
+    {'data': [4, True]}, {'data': [-1, 5]}, {'data': [4, 4]}, {'data': [5, 4]},
+    {'data': [4, 31]}, {'data': [4, 2**63]}, {'data': [4, 5.5]},
+])
+def test_strava_distance_basis_invalid_time(metadata):
+    summary, detail, streams = payloads()
+    streams['time']['series_type'] = 'distance'
+    streams['time'].update(metadata)
+    assert normalize(summary, detail, streams)['matching']['time_s'] == []
+
+
 def test_strava_offsets_pauses_and_gaps():
     report = normalize(*payloads())
     assert report["matching"]["time_s"] == [4, 5, 6, 7, 8, 24, 25]

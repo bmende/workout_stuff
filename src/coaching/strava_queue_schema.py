@@ -1,5 +1,7 @@
 """Additive schema for fixed Strava discovery runs and independent component jobs."""
 
+from .match_work_schema import _dirty_trigger
+
 MIGRATION_6 = """
 CREATE TABLE strava_discovery (
     id INTEGER PRIMARY KEY,
@@ -149,3 +151,20 @@ JOIN strava_fetches sf ON sf.id=s.fetch_id
 JOIN current_components c ON c.source_record_id=x.source_id AND c.component='summary'
     AND c.acquisition_id=sf.acquisition_id;
 """
+
+MIGRATION_14 = """
+-- A replay derives a snapshot, not a fetch. The unchanged fetch foreign keys
+-- retain the exact acquisitions, original observation times and stream bindings.
+ALTER TABLE strava_coherent_snapshots ADD COLUMN derivation_version TEXT
+    CHECK (derivation_version IS NULL OR derivation_version = 'strava-retained-time-v1');
+ALTER TABLE strava_coherent_snapshots ADD COLUMN derived_time_end_seconds INTEGER
+    CHECK ((derivation_version IS NULL AND derived_time_end_seconds IS NULL)
+        OR (derivation_version IS NOT NULL AND derived_time_end_seconds IS NOT NULL
+            AND typeof(derived_time_end_seconds) = 'integer' AND derived_time_end_seconds >= 0));
+CREATE INDEX strava_snapshot_derivation_by_fetch
+    ON strava_coherent_snapshots(source_id, streams_fetch_id, derivation_version, id DESC)
+    WHERE derivation_version IS NOT NULL;
+""" + _dirty_trigger(
+    "strava_retained_snapshot", "INSERT", "strava_coherent_snapshots", "NEW.source_id",
+    "NEW.derivation_version IS NOT NULL",
+)
