@@ -201,6 +201,91 @@ def test_work_budget_counts_arrays_and_record_slots_before_sdk(monkeypatch):
         decode_fit(over, collect=False)
 
 
+def _developer_description(*, index=0, number=2, endian='<', overrides=None):
+    fields = {0: (2, bytes([index])), 1: (2, bytes([number])), 2: (2, b'\x02'),
+              3: (7, b'caf\xc3\xa9\0'), 4: (2, b'\x01'), 6: (2, b'\x0a\x14'),
+              8: (7, b'm\0'), 14: (0x84, struct.pack(endian + 'H', 20))}
+    fields.update(overrides or {})
+    fields = {number: field for number, field in fields.items() if field is not None}
+    return (
+        bytes([0x45, 0, int(endian == '>')])
+        + struct.pack(endian + 'HB', 206, len(fields))
+        + bytes(part for number, (base, raw) in fields.items() for part in (number, len(raw), base))
+        + b'\x05' + b''.join(raw for _, raw in fields.values())
+    )
+
+
+def _developer_id(index):
+    return definition(4, 207, [(3, 1, 2)]) + bytes([4, index])
+
+
+def _developer_record_definition(index=0, number=2):
+    return b'\x66' + definition(6, 20, [(253, 4, 0x86)])[1:] + bytes([1, number, 1, index])
+
+
+@pytest.mark.parametrize('name', [b'caf\xc3\xa9\0', b'caf\xff\0'])
+def test_exact_developer_descriptions_repeat_before_and_after_use(name):
+    description = _developer_description(overrides={3: (7, name)})
+    use = _record(6, 'IB', STAMP + 28, 6)
+    prefix = compat_fit()[14:-2] + _developer_id(0) + description
+    baseline = decode_fit(envelope(prefix + _developer_record_definition() + use * 2))
+    repeated = decode_fit(envelope(prefix + description + _developer_record_definition()
+                                   + use + description + use))
+    assert repeated == baseline
+    assert repeated.parser == compat_parser()
+
+
+def test_equivalent_endianness_and_distinct_developer_keys():
+    body = compat_fit()[14:-2] + _developer_id(0) + _developer_id(1)
+    body += _developer_description() + _developer_description(endian='>')
+    body += _developer_description(number=3) + _developer_description(index=1)
+    for index, number in [(0, 2), (0, 3), (1, 2)]:
+        body += _developer_record_definition(index, number) + _record(6, 'IB', STAMP + 28, 6)
+    assert decode_fit(envelope(body), collect=False).parser == compat_parser()
+
+
+@pytest.mark.parametrize('changes', [
+    {3: (7, b'other\0')},
+    {2: (2, b'\x01')},
+    {8: (7, b's\0')},
+    {4: (2, b'\x02')},
+    {6: (2, b'\x0a\x15')},
+    {8: None},
+    {8: (7, b'm\0\0')},
+    {8: (7, b'm\xff\0')},  # SDK ignores the invalid byte; the wire comparison must not.
+    {14: (0x84, b'\x00\x14')},
+], ids=['name', 'base', 'units', 'array', 'scale-array', 'missing-field', 'string-padding',
+        'invalid-utf8', 'numeric-value'])
+def test_conflicting_developer_description_is_rejected_before_sdk(monkeypatch, changes):
+    body = compat_fit()[14:-2] + _developer_id(0) + _developer_description()
+    body += _developer_record_definition() + _record(6, 'IB', STAMP + 28, 6)
+    body += _developer_description(overrides=changes)
+    monkeypatch.setattr(Decoder, 'read', lambda *a, **kw: pytest.fail('SDK entered'))
+    with pytest.raises(FitDecodeError, match='^invalid_fit_developer_metadata$'):
+        decode_fit(envelope(body), collect=False)
+
+
+def test_duplicate_developer_id_still_rejected():
+    body = compat_fit()[14:-2] + _developer_id(0) + _developer_description() + _developer_id(0)
+    with pytest.raises(FitDecodeError, match='^ambiguous_fit_developer_id$'):
+        decode_fit(envelope(body), collect=False)
+
+
+def test_work_budget_counts_duplicate_developer_descriptions(monkeypatch):
+    body = compat_fit()[14:-2] + _developer_id(0)
+    description = _developer_description()
+    body += description + description + _developer_description(number=3)
+    body += _developer_record_definition(number=3) + _record(6, 'IB', STAMP + 28, 6)
+    data = envelope(body)
+    # The later distinct field occupies the third entry in the SDK's actual list.
+    monkeypatch.setattr(fit_decode, 'MAX_SDK_DEVELOPER_COMPARISONS', 3)
+    assert decode_fit(data, collect=False).parser == compat_parser()
+    monkeypatch.setattr(fit_decode, 'MAX_SDK_DEVELOPER_COMPARISONS', 2)
+    monkeypatch.setattr(Decoder, 'read', lambda *a, **kw: pytest.fail('SDK entered'))
+    with pytest.raises(FitDecodeError, match='^fit_sdk_developer_lookup_budget$'):
+        decode_fit(data, collect=False)
+
+
 def test_work_budget_counts_all_developer_descriptions_for_index(monkeypatch):
     body = compat_fit()[14:-2]
     body += definition(4, 207, [(3, 1, 2)]) + bytes([4, 0])

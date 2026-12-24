@@ -246,12 +246,14 @@ def _scan(data, start, end, failure_offset, profile, frame_limit):
                 for _ in range(take(1)[0]):
                     number, size, index = take(3)
                     key = (index, number)
-                    base = developer_profiles.get(key)
-                    if (key in seen_dev or base is None or not size
-                            or size % _BASE_SIZES[base]):
+                    description = developer_profiles.get(key)
+                    if key in seen_dev or description is None or not size:
+                        raise FitDecodeError('unsupported_fit_developer_field')
+                    base_size = _BASE_SIZES[description[0]]
+                    if size % base_size:
                         raise FitDecodeError('unsupported_fit_developer_field')
                     developer.append((number, size, index))
-                    developer_units += size // _BASE_SIZES[base]
+                    developer_units += size // base_size
                     seen_dev.add(key)
             field_count = len(fields) + len(developer)
             # Definitions retain dictionaries/format metadata; each decoded record also
@@ -276,9 +278,10 @@ def _scan(data, start, end, failure_offset, profile, frame_limit):
         raw_fields = {number: (base, take(size)) for number, size, base in definition.fields}
         take(sum(size for _, size, _ in definition.developer))
         if definition.global_number in (206, 207):
-            index = _developer_metadata(definition.global_number, raw_fields, developer_ids,
-                                        developer_profiles)
+            index = _developer_metadata(definition, raw_fields, developer_ids, developer_profiles)
             if index is not None:
+                # Garmin appends even identical descriptions; charge the full list length
+                # for each lookup, including repeats preceding a later distinct field.
                 descriptions_per_index[index] = descriptions_per_index.get(index, 0) + 1
         endian = 'big' if definition.architecture else 'little'
         native_raw = tuple(int.from_bytes(raw_fields[number][1], endian)
@@ -294,27 +297,39 @@ def _scan(data, start, end, failure_offset, profile, frame_limit):
     return events, malformed
 
 
-def _developer_metadata(global_number, fields, ids, descriptions):
+def _developer_metadata(definition, fields, ids, descriptions):
     def uint8(number):
         base, raw = fields.get(number, (None, b''))
         if base != 2 or len(raw) != 1 or raw[0] == 255:
             raise FitDecodeError('invalid_fit_developer_metadata')
         return raw[0]
 
-    if global_number == 207:
+    if definition.global_number == 207:
         index = uint8(3)
         if index in ids:
             raise FitDecodeError('ambiguous_fit_developer_id')
         ids.add(index)
-    else:
-        index, number, base = (uint8(field) for field in (0, 1, 2))
-        name_base, name = fields.get(3, (None, b''))
-        if (index not in ids or (index, number) in descriptions or base not in _BASE_SIZES
-                or name_base != 7 or not name.rstrip(b'\0') or not name.endswith(b'\0')):
-            raise FitDecodeError('invalid_fit_developer_metadata')
-        descriptions[(index, number)] = base
-        return index
-    return None
+        return None
+
+    index, number, base = (uint8(field) for field in (0, 1, 2))
+    name_base, name = fields.get(3, (None, b''))
+    if (index not in ids or base not in _BASE_SIZES or name_base != 7
+            or not name.rstrip(b'\0') or not name.endswith(b'\0')):
+        raise FitDecodeError('invalid_fit_developer_metadata')
+
+    # Compare every declared field and wire type. Normalize numeric endianness
+    # per element, but keep strings byte-exact (the SDK drops invalid UTF-8).
+    signature = {}
+    for field, (wire_type, raw) in fields.items():
+        size = _BASE_SIZES[wire_type]
+        if definition.architecture and size > 1:
+            raw = b''.join(raw[i:i + size][::-1] for i in range(0, len(raw), size))
+        signature[field] = (wire_type, raw)
+    key = (index, number)
+    description = (base, signature)
+    if descriptions.setdefault(key, description) != description:
+        raise FitDecodeError('invalid_fit_developer_metadata')
+    return index
 
 
 def _native_definition(global_number, fields, profile):
