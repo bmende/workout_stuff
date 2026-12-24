@@ -7,11 +7,30 @@ from sqlite3 import Error as SQLiteError
 
 from .config import Settings
 from .evidence_service import build_evidence, reprocess_strava
+from .fit_decode import COMPAT_LIMITATION, compat_parser, strict_parser
 from .match_decisions import review, valid_token
 from .match_output import current_listing, listing, show
 from .match_service import MAX_CANDIDATES, MatchError, _id, assess
 from .match_work import DEFAULT_SOURCES, drain_matching, work_status
 from .storage import Store
+
+_PUBLIC_EVIDENCE_LIMITATIONS = frozenset({
+    COMPAT_LIMITATION, 'fit_compatibility_native_fields_only',
+    'fit_timer_duration_conflict', 'strava_moving_time_conflict', 'no_observed_active_time',
+    'missing_utc_identity_anchors', 'unknown_sport', 'unknown_subtype',
+    'insufficient_detailed_evidence', 'distance_reset', 'conflicting_strava_sport',
+    'invalid_time_offsets', 'multiple_fit_sessions', 'missing_fit_session',
+    'invalid_fit_session_bounds', 'invalid_fit_record_clock', 'fit_records_outside_session',
+    'missing_or_invalid_fit_distance_samples', 'missing_or_invalid_fit_hr_samples',
+    'ambiguous_fit_timer_event', 'unplaced_fit_timer_event', 'fit_timer_unobserved',
+    'fit_timer_events_outside_session',
+}) | frozenset(
+    pattern.format(key=key)
+    for key in ('time', 'distance', 'heartrate', 'moving')
+    for pattern in ('missing_{key}_stream', 'invalid_{key}_stream_metadata',
+                    '{key}_alignment_unverified', 'unaligned_{key}_stream',
+                    'invalid_{key}_samples')
+)
 
 
 class _LocalParser(argparse.ArgumentParser):
@@ -90,8 +109,14 @@ def run(args):
             result = build_evidence(store, args.source, strava_snapshot_id=args.strava_snapshot,
                                     coros_fit_acquisition_id=args.coros_fit_acquisition,
                                     migrate=True)
-            output = dict(id=result.id, source_id=result.source_id,
-                          rules_version=result.rules_version)
+            public_parsers = {strict_parser(), compat_parser(), 'strava-keyed-json-v1'}
+            output = dict(
+                id=result.id, source_id=result.source_id, rules_version=result.rules_version,
+                parser_version=(result.parser_version if result.parser_version in public_parsers
+                                else 'unknown'),
+                limitations=[code for code in result.limitations
+                             if code in _PUBLIC_EVIDENCE_LIMITATIONS],
+            )
         elif args.match_action == "assess":
             output = assess(store, args.source, limit=args.limit, migrate=True)
         elif args.match_action in ('drain', 'reconcile'):

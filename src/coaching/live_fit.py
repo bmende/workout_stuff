@@ -1,7 +1,6 @@
 """Verified live COROS FIT completion. Callers hold the shared writer lock."""
 
 import hashlib
-import io
 import json
 import os
 import secrets
@@ -13,8 +12,8 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 from .coros_maintenance_schema import has_current_fit
-from .downloads import DownloadError, _DownloadReceipt, _validate_fit
-from .fit import MAX_FIT_BYTES
+from .downloads import _DownloadReceipt, _validate_fit_bytes
+from .fit_decode import MAX_FIT_BYTES, FitDecodeError, compat_parser, decode_fit
 from .legacy_fit import (
     _DIGEST,
     _DIR_FLAGS,
@@ -389,11 +388,13 @@ def _parser_version():
         raise _Unresolved("parser_unavailable") from None
 
 
-def _parse(data):
+def _parse(data, expected_parser):
     try:
-        _validate_fit(io.BytesIO(data))
-    except DownloadError:
-        raise _Unresolved("invalid_fit") from None
+        decode_fit(data, collect=False, expected_parser=expected_parser, allow_strict_chains=True)
+    except FitDecodeError as exc:
+        if str(exc) == 'parser_version_mismatch':
+            raise _Unresolved('parser_version_mismatch') from None
+        raise _Unresolved('invalid_fit') from None
 
 
 def _checkpoint(stage):
@@ -451,8 +452,7 @@ def commit_live_fit(namespace, pair, source, *, tool, provenance, retrieve, job_
         size = len(data)
         if not 0 < size <= MAX_FIT_BYTES:
             raise _Unresolved("invalid_fit_size")
-        parser = _parser_version()
-        _validate_fit(io.BytesIO(data))
+        parser = _validate_fit_bytes(data).parser
         digest = _hash(data)
         os.fsync(response_pin.fd)
         os.fsync(response_pin.directory.fd)
@@ -532,8 +532,8 @@ def _recover_one(namespace, raw, intent_id):
                 "SELECT 1 FROM live_fit_intent_completions WHERE intent_id=?", (intent_id,)
             ).fetchone():
                 return FitRecoveryOutcome(intent_id, "already_complete")
-        if intent["parser_version"] != _parser_version():
-            raise _Unresolved("parser_version_mismatch")
+        if intent['parser_version'] not in (_parser_version(), compat_parser()):
+            raise _Unresolved('parser_version_mismatch')
         if (
             not isinstance(intent["sha256"], str)
             or not _DIGEST.fullmatch(intent["sha256"])
@@ -582,7 +582,7 @@ def _recover_one(namespace, raw, intent_id):
                 raise _Unresolved("delivery_proof_mismatch")
             del value
             data, fit_pin = _verified_fit(raw, intent, files)
-            _parse(data)
+            _parse(data, intent['parser_version'])
             _complete(namespace, pair, intent, fit_pin, response_pin)
         return FitRecoveryOutcome(intent_id, "recovered")
     except _Unresolved as exc:

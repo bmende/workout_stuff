@@ -57,6 +57,15 @@ def test_exact_versions_and_semantic_fingerprints(store, monkeypatch):
                        (other_id, first.id))
 
 
+@pytest.mark.parametrize('retained_fit', ['strict-fit-v1/fitdecode==0.0.0'], indirect=True)
+def test_verified_fit_build_rejects_unknown_recorded_parser(store, retained_fit):
+    source_id, _, _, _ = retained_fit
+    with pytest.raises(EvidenceError, match='parser_version_mismatch'):
+        build_evidence(store, source_id, coros_fit_acquisition_id=1)
+    with store.connection() as db:
+        assert not db.execute('SELECT 1 FROM normalized_evidence_versions').fetchone()
+
+
 def test_verified_fit_build_rejects_tamper_even_on_rebuild(store, retained_fit):
     source_id, label, target, data = retained_fit
     first = build_evidence(store, source_id, coros_fit_acquisition_id=1)

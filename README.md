@@ -183,6 +183,20 @@ offsets are nonnegative. Pagination reflects the current database, not a fixed
 snapshot. These commands perform no provider calls, but normal local initialization
 and migrations may write files. Displayed workout metadata is still private.
 
+FIT import and acquisition try strict `fitdecode` first. For the known one-byte
+`uint32` Event `data` declaration only, the app can validate a single original
+with the pinned Garmin FIT SDK after independently checking its complete structure
+and CRCs. The review labels this as compatibility, reports affected message counts,
+and excludes the malformed fields, their derived values (including `timer_trigger`),
+and developer measurements. Independently verified native timer timestamps and
+start/stop actions remain usable. The original bytes are never repaired. Unknown
+or ambiguous structures, compressed timestamps on this path, and any SDK decode
+error are rejected, even if the SDK returned some messages. The compatibility
+path also caps decoded field and developer lookup work before running the SDK.
+Relative and invalid timestamps do not become UTC anchors. Local evidence builds
+require the recorded acquisition parser and list the parser and limitations
+without printing raw samples.
+
 ## Local match suggestions
 
 Run `coaching init` to migrate an existing store, then use local source and assessment IDs:

@@ -323,6 +323,11 @@ def _print_fit_review(review):
 
     metrics = review.metrics
     print("FIT review")
+    compat = review.provenance.get('compatibility')
+    if compat is not None:
+        print(f"Parser: {text(review.provenance['parser'])}")
+        print(f"Validated compatibility; affected messages: {compat['affected_message_count']}")
+        print("Malformed Event data and derived fields were excluded; native fields only.")
     print(f"Records: {text(metrics.get('record_count'))}; laps: {text(metrics.get('lap_count'))}")
     intervals(metrics.get("observed_intervals"))
     print("Power: FIT record power; measurement method unknown.")
@@ -810,15 +815,18 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "import-fit":
         with exclusive_lock(settings.data_dir / ".writer.lock"):
-            digest, stored = import_fit(args.path, settings.data_dir / "raw")
+            digest, stored, fit_parser = import_fit(
+                args.path, settings.data_dir / 'raw', with_parser=True,
+            )
             inserted = store.store_original_file(
                 digest,
                 str(stored.relative_to(settings.data_dir)),
                 "local_fit",
                 stored.stat().st_size,
-                "fitdecode",
+                fit_parser,
             )
-        print(json.dumps({"sha256": digest, "path": str(stored), "new": inserted}, sort_keys=True))
+        print(json.dumps({"sha256": digest, "path": str(stored), "new": inserted,
+                          "parser": fit_parser}, sort_keys=True))
         return 0
     if args.command == "totals":
         print(json.dumps(store.sport_totals(), sort_keys=True))

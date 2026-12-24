@@ -4,6 +4,7 @@ from hashlib import sha256
 import pytest
 from test_storage_safety import _fit_crc
 
+from coaching.fit_decode import strict_parser
 from coaching.normalized_evidence import normalize_strava
 from coaching.storage import Store
 from coaching.strava_snapshots import append_fetch, current_strava_snapshot, metadata_bindings
@@ -92,7 +93,8 @@ def workout_fit(*, subtype=7, sport=2, second_session=False, developer_clock=Non
 
 
 @pytest.fixture
-def retained_fit(store):
+def retained_fit(store, request):
+    parser = getattr(request, 'param', strict_parser())
     label = "synthetic-coros-label"
     source_id = store.upsert_source("coros", label, {"labelId": label, "sportType": 2}, sport="2")
     data = workout_fit()
@@ -108,8 +110,8 @@ def retained_fit(store):
                       parser_version, bytes) VALUES (?, 'coros_provided_fit', ?, ?, 'test', ?)""",
                    (digest, f"raw/{name}", START, len(data)))
         db.execute("""INSERT INTO live_fit_acquisitions VALUES
-                      (1, ?, ?, ?, '2', ?, 'test', 'downloadActivityFitFiles', 'blob', ?, ?)""",
-                   (source_id, digest, label, START, digest, "not-a-build-input"))
+                      (1, ?, ?, ?, '2', ?, ?, 'downloadActivityFitFiles', 'blob', ?, ?)""",
+                   (source_id, digest, label, START, parser, digest, "not-a-build-input"))
         db.execute("INSERT INTO live_fit_source_file_relations VALUES (?, ?, 1)",
                    (source_id, digest))
     return source_id, label, target, data

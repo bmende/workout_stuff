@@ -12,6 +12,7 @@ license = {text = "MIT"}
 authors = [{name = "Local user"}]
 dependencies = [
   "fitdecode>=0.10.0,<1",
+  "garmin-fit-sdk==21.223.0",
   "httpx>=0.27.0,<1",
 ]
 

@@ -11,6 +11,7 @@ from bisect import bisect_right
 from collections import defaultdict
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from math import isfinite
 from pathlib import Path
@@ -18,9 +19,8 @@ from typing import Any
 
 import fitdecode
 
+from .fit_decode import MAX_FIT_BYTES, DecodedFit, FitDecodeError, decode_fit
 from .models import Review
-
-MAX_FIT_BYTES = 50_000_000
 
 
 class FitImportError(ValueError):
@@ -64,7 +64,7 @@ def _decoder_path(source: Path, raw_dir: Path) -> Iterator[Path]:
             Path(temporary_name).unlink(missing_ok=True)
 
 
-def import_fit(source: Path, raw_dir: Path) -> tuple[str, Path]:
+def import_fit(source: Path, raw_dir: Path, *, with_parser=False):
     """Validate and content-address an explicit local FIT/FIT.GZ import."""
     try:
         source_size = source.stat().st_size
@@ -88,8 +88,7 @@ def import_fit(source: Path, raw_dir: Path) -> tuple[str, Path]:
     compressed = source.suffix.lower() == ".gz"
     try:
         with _decoder_path(source, raw_dir) as candidate:
-            with fitdecode.FitReader(candidate) as reader:
-                next(iter(reader), None)
+            parsed = _decode_path(candidate, collect=False)
     except (OSError, EOFError) as exc:
         raise FitImportError("FIT.GZ file is unreadable") from exc
     except FitImportError:
@@ -121,7 +120,16 @@ def import_fit(source: Path, raw_dir: Path) -> tuple[str, Path]:
                     os.unlink(temporary_name)
                 except FileNotFoundError:
                     pass
-    return digest, stored
+    return (digest, stored, parsed.parser) if with_parser else (digest, stored)
+
+
+def _decode_path(path: Path, *, collect=True) -> DecodedFit:
+    try:
+        with path.open('rb') as handle:
+            return decode_fit(handle.read(MAX_FIT_BYTES + 1), collect=collect,
+                              allow_strict_chains=True)
+    except FitDecodeError as exc:
+        raise FitImportError(f'file is not a readable FIT file ({exc})') from None
 
 
 MAX_INTERVAL_SECONDS = 10
@@ -521,51 +529,65 @@ def review_fit(path: Path, activity_id: str) -> Review:
     raw_dir = path.parent
     try:
         with _decoder_path(path, raw_dir) as candidate:
-            with fitdecode.FitReader(candidate) as reader:
-                for frame in reader:
-                    if not isinstance(frame, fitdecode.records.FitDataMessage):
-                        continue
-                    if frame.name == "lap":
-                        laps.append({field.name: field.value for field in frame.fields})
-                        # Developer fields may reuse native names with different units.
-                        # The compressed header timestamp has no field definition.
-                        native_laps.append(
-                            {
-                                field.name: field.value
-                                for field in frame.fields
-                                if (field.field_def is not None and not field.field_def.is_dev)
-                                or (
-                                    field.field_def is None
-                                    and field.field is fitdecode.profile.FIELD_TYPE_TIMESTAMP
-                                )
-                            }
-                        )
-                    elif frame.name in ("record", "event"):
-                        # Keep native enhanced speed separate from the decoder's copy
-                        # derived from legacy speed. Packed speed is a legacy fallback.
-                        values = {
-                            field.name: None
-                            if field.name == "speed" and field.value == _PACKED_SPEED_INVALID
-                            else field.value
+            parsed = _decode_path(candidate)
+            if parsed.compatibility is not None:
+                return _review_compat(parsed, activity_id)
+            for frame in parsed.messages:
+                if frame.name == "lap":
+                    laps.append({field.name: field.value for field in frame.fields})
+                    # Developer fields may reuse native names with different units.
+                    # The compressed header timestamp has no field definition.
+                    native_laps.append(
+                        {
+                            field.name: field.value
                             for field in frame.fields
-                            if field.field_def is None and field.name != "enhanced_speed"
+                            if (field.field_def is not None and not field.field_def.is_dev)
+                            or (
+                                field.field_def is None
+                                and field.field is fitdecode.profile.FIELD_TYPE_TIMESTAMP
+                            )
                         }
-                        for field in frame.fields:
-                            if field.field_def is None or field.field_def.is_dev:
-                                continue
-                            if (
-                                field.name == "speed"
-                                and not _valid("speed", field.value)
-                                and _valid("speed", values.get("speed"))
-                            ):
-                                continue
-                            values[field.name] = field.value
-                        if frame.name == "record":
-                            records.append(values)
-                        else:
-                            events.append(values)
+                    )
+                elif frame.name in ("record", "event"):
+                    # Keep native enhanced speed separate from the decoder's copy
+                    # derived from legacy speed. Packed speed is a legacy fallback.
+                    values = {
+                        field.name: None
+                        if field.name == "speed" and field.value == _PACKED_SPEED_INVALID
+                        else field.value
+                        for field in frame.fields
+                        if field.field_def is None and field.name != "enhanced_speed"
+                    }
+                    for field in frame.fields:
+                        if field.field_def is None or field.field_def.is_dev:
+                            continue
+                        if (
+                            field.name == "speed"
+                            and not _valid("speed", field.value)
+                            and _valid("speed", values.get("speed"))
+                        ):
+                            continue
+                        values[field.name] = field.value
+                    if frame.name == "record":
+                        records.append(values)
+                    else:
+                        events.append(values)
     except FitImportError:
         raise
     except Exception as exc:
         raise FitImportError("FIT parser failed during review") from exc
     return review_records(records, laps, activity_id, events, _native_laps=native_laps)
+
+
+def _review_compat(parsed: DecodedFit, activity_id: str) -> Review:
+    records = [m.values for m in parsed.messages if m.name == 'record']
+    laps = [m.values for m in parsed.messages if m.name == 'lap']
+    events = [m.values for m in parsed.messages if m.name == 'event']
+    review = review_records(records, laps, activity_id, events)
+    return replace(
+        review,
+        limitations=(*review.limitations, *parsed.compatibility['warnings']),
+        provenance={**review.provenance, 'parser': parsed.parser,
+                    'compatibility': parsed.compatibility,
+                    'speed_source': 'valid_native_enhanced_else_valid_native_speed'},
+    )

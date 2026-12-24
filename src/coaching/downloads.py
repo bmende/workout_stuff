@@ -16,8 +16,9 @@ from pathlib import Path
 from typing import Any, BinaryIO
 from urllib.parse import urljoin, urlparse
 
-import fitdecode
 import httpx
+
+from .fit_decode import MAX_FIT_BYTES, DecodedFit, FitDecodeError, decode_fit
 
 
 class DownloadError(ValueError):
@@ -181,16 +182,24 @@ def _iter_response_bytes(response: Any, deadline: float) -> Iterator[bytes]:
         raise DownloadError("FIT download read failed") from exc
 
 
-def _validate_fit(path: Path | BinaryIO) -> None:
-    """Consume every FIT frame so truncated/corrupt trailing data is rejected."""
+def _validate_fit(path: Path | BinaryIO) -> DecodedFit:
+    """Verify a complete FIT and return the parser identity, without retaining samples."""
     try:
-        with fitdecode.FitReader(
-            path, check_crc=fitdecode.CrcCheck.RAISE, error_handling=fitdecode.ErrorHandling.RAISE,
-        ) as reader:
-            for _frame in reader:
-                pass
-    except Exception:
-        raise DownloadError("download is not a readable FIT file") from None
+        if isinstance(path, Path):
+            with path.open('rb') as handle:
+                data = handle.read(MAX_FIT_BYTES + 1)
+        else:
+            data = path.read(MAX_FIT_BYTES + 1)
+        return _validate_fit_bytes(data)
+    except OSError:
+        raise DownloadError('download is not a readable FIT file') from None
+
+
+def _validate_fit_bytes(data: bytes) -> DecodedFit:
+    try:
+        return decode_fit(data, collect=False, allow_strict_chains=True)
+    except FitDecodeError as exc:
+        raise DownloadError(f'download is not a readable FIT file ({exc})') from None
 
 
 @dataclass(frozen=True, repr=False)

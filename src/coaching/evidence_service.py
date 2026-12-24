@@ -1,30 +1,22 @@
 """Explicit single-input normalization using only private local acquisition storage."""
 
-import io
 from contextlib import ExitStack
 from dataclasses import dataclass
 
-import fitdecode
-
 from .acquisition_storage import json_text
+from .fit_decode import MAX_FIT_FRAMES as _MAX_FIT_FRAMES
+from .fit_evidence import decode_fit_evidence
 from .legacy_fit import _DIGEST
 from .live_fit import (
     LiveFitError,
     _directory,
     _migrated_namespace,
     _original_matches,
-    _parser_version,
     _verified_fit,
     checked_source,
 )
 from .locks import ProcessLocked
-from .normalized_evidence import (
-    MAX_POINTS,
-    RULES_VERSION,
-    EvidenceError,
-    normalize_fit,
-    normalize_strava,
-)
+from .normalized_evidence import RULES_VERSION, EvidenceError, normalize_strava
 from .sqlite_ids import next_positive_rowid_sql
 from .strava_snapshots import (
     _snapshot,
@@ -34,15 +26,7 @@ from .strava_snapshots import (
     metadata_bindings,
 )
 
-MAX_FIT_FRAMES = 250_000  # Includes definitions and ignored messages.
-# fitdecode's default processor converts timestamp fields to UTC datetimes, without units.
-_FIT_FIELDS = {
-    "session": {"start_time": None, "timestamp": None, "total_elapsed_time": "s",
-                "total_timer_time": "s", "total_distance": "m", "sport": None,
-                "sub_sport": None},
-    "record": {"timestamp": None, "distance": "m", "heart_rate": "bpm"},
-    "event": {"timestamp": None, "event": None, "event_type": None, "event_group": None},
-}
+MAX_FIT_FRAMES = _MAX_FIT_FRAMES  # Includes definitions and ignored messages.
 
 
 @dataclass(frozen=True)
@@ -118,42 +102,8 @@ def reprocess_strava(store, source_ids, *, migrate=False):
 
 
 def _decode_fit(data):
-    messages = {name: [] for name in _FIT_FIELDS}
-    headers = 0
-    try:
-        with fitdecode.FitReader(io.BytesIO(data), check_crc=fitdecode.CrcCheck.RAISE,
-                                 error_handling=fitdecode.ErrorHandling.RAISE) as reader:
-            for count, frame in enumerate(reader, 1):
-                if count > MAX_FIT_FRAMES:
-                    raise EvidenceError("FIT evidence frame budget exceeded")
-                if isinstance(frame, fitdecode.records.FitHeader):
-                    headers += 1
-                    if headers > 1:
-                        raise EvidenceError("Chained FIT files are not normalized")
-                if not isinstance(frame, fitdecode.records.FitDataMessage):
-                    continue
-                # Even ignored messages may influence fitdecode's compressed clock.
-                if frame.time_offset is not None:
-                    raise EvidenceError("Unsupported compressed FIT evidence timestamp")
-                expected = _FIT_FIELDS.get(frame.name)
-                if expected is None:
-                    continue
-                records = messages[frame.name]
-                if len(records) >= MAX_POINTS:
-                    raise EvidenceError("FIT evidence record budget exceeded")
-                values = {}
-                for field in frame.fields:
-                    if field.name not in expected:
-                        continue
-                    if (field.field_def is not None and not field.field_def.is_dev
-                            and field.units == expected[field.name]):
-                        values[field.name] = field.value
-                records.append(values)
-    except EvidenceError:
-        raise
-    except Exception:
-        raise EvidenceError("FIT evidence could not be decoded") from None
-    return normalize_fit(messages["session"], messages["record"], messages["event"])
+    evidence, _ = decode_fit_evidence(data, frame_limit=MAX_FIT_FRAMES)
+    return evidence
 
 
 def _coros(db, namespace, files, source_id, acquisition_id):
@@ -188,8 +138,10 @@ def _coros(db, namespace, files, source_id, acquisition_id):
         raise EvidenceError("Invalid retained FIT identity")
     raw = _directory(namespace.data_fd, "raw", files)
     data, pin = _verified_fit(raw, row, files)
-    evidence = _decode_fit(data)
-    return evidence, _parser_version(), {"acquisition_parser": acquisition_parser}, pin
+    evidence, parser = decode_fit_evidence(
+        data, frame_limit=MAX_FIT_FRAMES, expected_parser=acquisition_parser,
+    )
+    return evidence, parser, {"acquisition_parser": acquisition_parser}, pin
 
 
 def _save(db, source_id, ref_column, ref_id, parser, evidence, context):
