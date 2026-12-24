@@ -4,6 +4,7 @@ import json
 from datetime import UTC, datetime
 
 from .acquisition_storage import EVIDENCE_SCHEMA_VERSION, _sha256, normalize_evidence
+from .activity_detailed_review import detailed_source
 from .coros_maintenance_schema import has_current_fit
 from .match_decisions import _canonical, _class
 from .match_service import (
@@ -173,6 +174,9 @@ def review_activity(store, activity_id):
         if canonical['origin'] not in ('standalone', 'match'):
             raise MatchError('Invalid canonical origin')
         sources = [_source_review(db, source) for source in canonical['source_ids']]
+        detailed_sources = [detailed_source(store, db, item['source_id'], item['provider'])
+                            for item in sources]
     return dict(canonical=canonical, sources=sources,
                 canonical_conflicts=_canonical_conflicts(canonical, sources),
-                complementary_conflicts=_complementary_conflicts(sources))
+                complementary_conflicts=_complementary_conflicts(sources),
+                detailed_sources=detailed_sources)

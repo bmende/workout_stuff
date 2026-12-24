@@ -587,6 +587,30 @@ automatically confirm a suggestion, or claim complete combined FIT/stream analys
 The command uses one read-only transaction and does not initialize or migrate a
 store. Historical canonical values and current source observations may differ.
 
+The detailed review extension adds separate `detailed_sources` sections for those
+same confirmed links, using only each source's exact current input. Verified FIT
+bytes feed the existing interval and lap review: weighted HR, power, cadence and
+speed, per-field coverage, and source lap distance/timer/elapsed totals. Legacy and
+enhanced speed coverage are shown separately. Strava uses its coherent retained
+snapshot to report valid aligned sample min/mean/max for HR, power, elevation and
+cadence, plus separately labeled provider-reported elevation gain. These sample
+means are unweighted, not workout time averages; validated sampling basis and
+resolution are visible. Neither source's results overwrite the other or the frozen
+canonical summary, and no sample timelines are combined.
+
+Strava sample screening is a local plausibility policy: HR 25–240 bpm, power
+0–3,000 W, cadence 0–220 rpm, with zero power/cadence retained and exclusions
+counted. Reported elevation gain outside 0–100,000 m is omitted. These are review
+bounds, not medical thresholds or changes to original data, FIT decoding or matching.
+Missing/unusable current inputs produce explicit limitations rather than falling
+back to historical files. No GPS, raw samples, provider prose or private file paths
+are returned. The FIT descriptor reader uses Linux `/proc/self/fd`; ordinary SQLite
+read-only connections retain their existing WAL-sidecar behavior. Synthetic tests
+cover source selection, file tampering/replacement, field exclusions, laps, sampling
+metadata and deterministic output. Verification: 934 passed, two environment skips;
+independent review findings were corrected before release. No real links, provider
+calls or private-data migrations were needed for this extension.
+
 New Strava queued summary acquisitions project valid positive elapsed seconds and,
 when representable, an end derived from UTC start plus elapsed time. This supplies
 metadata-only matching without requiring stream traces. The derived end is marked

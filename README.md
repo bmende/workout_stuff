@@ -242,6 +242,34 @@ primary or linked sources; inactive activities are not reviewable.
 The report can change as selected local evidence changes. It does not merge samples,
 fetch data, load provider credentials, normalize evidence, or change any links.
 
+### Detailed metrics by linked source
+
+`detailed_sources` is separate from the saved summary and its conflict reports. Each
+entry names a confirmed local source and its exact current FIT acquisition or Strava
+snapshot. A missing, blocked, or unverifiable input is reported with a reason code;
+the review does not fall back to an older input.
+
+- **COROS FIT:** interval-weighted heart rate, power, cadence, and speed, with valid
+  seconds, record coverage, and timer assumptions. Speed prefers valid enhanced speed
+  over legacy speed; record coverage reports the two fields separately. FIT laps show
+  recorded distance and duration separately from interval metrics within usable lap windows.
+- **Strava:** min, mean, and max for valid heart-rate, power, elevation, and cadence
+  samples from streams with compatible metadata and a usable time stream. Time coverage
+  identifies the sampling basis (`time` or `distance`) and resolution when provided.
+  Matching sample counts, basis, and resolution do not prove that individual samples
+  align. These are unweighted sample statistics, not time-weighted or moving-time metrics.
+  The review excludes readings outside 25–240 bpm, 0–3,000 W, 0–220 rpm, and
+  −12,000 to 100,000 m of absolute elevation. These are broad plausibility limits,
+  not training zones. Zero power and cadence are valid. Provider-reported elevation
+  gain is shown separately if it is between 0 and 100,000 m for the activity; it is not
+  calculated from the elevation samples. Strava laps are not reviewed.
+
+The report keeps distinct methods and disagreements visible rather than merging the
+sources or filling gaps from another source. It does not print sample arrays, GPS,
+provider text, or retained file paths. Review uses the existing read-only SQLite
+connection; SQLite may use WAL sidecars, but the command does not write application
+records or retained files.
+
 ## Current commands
 
 ```bash
