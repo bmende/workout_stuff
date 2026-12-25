@@ -302,7 +302,7 @@ def test_cli_preview_does_not_mutate_and_apply_cannot_join_canonicals(store, pai
     path = store.path.parent / "coaching.sqlite3"
     store.path.rename(path)
     store = Store(path)
-    args = ["--data-dir", str(path.parent), "matches", "confirm", str(ident)]
+    args = ["--data-dir", str(path.parent), "matches", "confirm", str(ident), "--json"]
     assert main(args) == 0
     token = json.loads(capsys.readouterr().out)["preview_token"]
     assert count(store, "activities") == 0 and count(store, "source_links") == 0
@@ -324,7 +324,7 @@ def test_match_cli_apply_and_replay(store, pair, capsys):
     store.path.rename(path)
     store = Store(path)
     cmd = ["--data-dir", str(path.parent), "matches", "confirm", str(ident),
-           "--primary", str(primary)]
+           "--primary", str(primary), "--json"]
     assert main(cmd) == 0
     preview = json.loads(capsys.readouterr().out)
     assert preview["canonical_after"]["primary_source_id"] == primary

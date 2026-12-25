@@ -4,6 +4,7 @@ from math import isfinite
 
 from . import match_service as matching
 from .live_fit import _namespace
+from .match_activity import activity_context
 from .match_decisions import decision_status
 from .match_service import _SPORTS, _SUBTYPES, MAX_LIST, MatchError, _id, _object
 from .match_work_schema import generation
@@ -84,13 +85,16 @@ def _view(row, details=False):
     return view
 
 
-def text_context(db, row):
+def text_context(db, row, activities=None):
     """Read local provider labels and text-only reasons in the assessment snapshot."""
     providers = []
     for key in ('source_id', 'candidate_id'):
         record = matching._source(db, row[key])
         providers.append(record[0] if record and record[0] in ('strava', 'coros') else None)
-    return {'providers': providers, **_text_reasons(row)}
+    context = {'providers': providers, **_text_reasons(row)}
+    if activities is not None:
+        context['activities'] = activities(row, providers)
+    return context
 
 
 def _text_reasons(row):
@@ -113,7 +117,7 @@ def show(store, assessment_id, *, text_details=False):
                          (assessment_id,)).fetchone()
         if row is None:
             raise MatchError("Local assessment not found")
-        context = text_context(db, row) if text_details else {}
+        context = text_context(db, row, activity_context(db)) if text_details else {}
         return dict(**_view(row, details=True), decision=decision_status(db, row), **context)
 
 
@@ -134,9 +138,10 @@ def listing(store, *, limit=20, before=None, source=None, text_details=False):
         rows = db.execute(f"SELECT {_COLUMNS} FROM match_assessments {predicate} "
                           "ORDER BY id DESC LIMIT ?", (*args, limit + 1)).fetchall()
         cache = {}
+        activities = activity_context(db) if text_details else None
         return dict(assessments=[dict(**_view(row, details=text_details),
                                       decision=decision_status(db, row, cache),
-                                      **(text_context(db, row) if text_details else {}))
+                                      **(text_context(db, row, activities) if text_details else {}))
                                  for row in rows[:limit]],
                     next_before=rows[limit - 1]["id"] if len(rows) > limit else None)
 
@@ -164,6 +169,7 @@ def current_listing(store, *, limit=20, before=None, source=None, text_details=F
                             JOIN match_assessments a ON a.id=p.assessment_id {clause}
                             ORDER BY p.assessment_id DESC LIMIT ?''', (*args, limit + 1)).fetchall()
         cache = {}
+        activities = activity_context(db) if text_details else None
         items = []
         for row in rows[:limit]:
             decision = decision_status(db, row, cache)
@@ -189,7 +195,7 @@ def current_listing(store, *, limit=20, before=None, source=None, text_details=F
             current &= _object(row['payload']).get('canonical_ids') == links
             view = _view(row, details=text_details)
             if text_details:
-                view.update(text_context(db, row))
+                view.update(text_context(db, row, activities))
             active = bool(row['active'])
             view['historical'] = not (current and active)
             if (not current or not active) and decision['status'] in (

@@ -94,8 +94,11 @@ def add_arguments(sub):
             confirm_parser = parser
 
     for parser in (activity, listing_parser, show_parser, confirm_parser):
-        parser.add_argument('--text', action='store_true',
-                            help='show readable tables (default: JSON)')
+        output_format = parser.add_mutually_exclusive_group()
+        output_format.add_argument('--json', action='store_true',
+                                   help='show JSON instead of tables')
+        output_format.add_argument('--text', action='store_true',
+                                   help='show readable tables (default; compatibility alias)')
 
     evidence = sub.add_parser("evidence", help="normalize selected retained local inputs")
     evidence.error = _LocalParser.error.__get__(evidence)
@@ -116,7 +119,10 @@ def run(args):
         settings = Settings.from_environment(load_provider_credentials=False)
         store = Store(args.data_dir.expanduser() / settings.database_path.name
                       if args.data_dir else settings.database_path)
-        text = getattr(args, 'text', False)
+        table_command = (args.command == 'review-activity' or
+                         (args.command == 'matches' and
+                          args.match_action in ('list', 'show', 'confirm')))
+        text = table_command and not args.json
         if args.command == "review-activity":
             output = review_activity(store, args.id)
         elif args.command == "evidence" and args.evidence_action == "reprocess-strava":
@@ -155,9 +161,9 @@ def run(args):
         elif args.command == 'review-activity':
             print(activity_text(output))
         elif args.match_action == 'list':
-            print(match_list_text(output, history=args.history))
+            print(match_list_text(output, history=args.history, timezone=settings.timezone))
         elif args.match_action == 'show':
-            print(match_text(output))
+            print(match_text(output, timezone=settings.timezone))
         else:
             print(confirmation_text(output))
         return 0

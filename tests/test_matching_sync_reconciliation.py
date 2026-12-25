@@ -13,7 +13,7 @@ from coaching import match_service, match_work
 from coaching.cli import main
 from coaching.locks import exclusive_lock
 from coaching.match_decisions import review
-from coaching.match_output import current_listing
+from coaching.match_output import current_listing, show
 from coaching.match_work import drain_matching
 from coaching.match_work_schema import DIRTY
 from coaching.storage import Store
@@ -31,9 +31,16 @@ def test_manual_arrival_orders_produce_detailed_current_suggestion(local, first,
     assert pair(store)['confidence'] == 'high'
     assert pair(store)['assessment_status'] == 'current' and not pair(store)['provisional']
     assert links(store) == 0
+    item = current_listing(store, text_details=True)['assessments'][0]
+    assert item['activities'] == show(store, item['id'], text_details=True)['activities']
+    for provider, activity in zip(item['providers'], item['activities'], strict=True):
+        assert activity['start_utc'] == START
+        assert activity['end_utc'] == '2025-01-01T00:02:00+00:00'
+        assert activity['end_derived'] == (provider == 'strava')
     assert main(['--data-dir', str(store.path.parent), 'matches', 'list']) == 0
     out = capsys.readouterr().out
-    assert all(secret not in out for secret in (LABEL, TITLE, str(REMOTE_ID), 'snapshot', 'sha256'))
+    assert f'Title: {TITLE[:28]}…' in out
+    assert all(secret not in out for secret in (LABEL, str(REMOTE_ID), 'snapshot', 'sha256'))
 
 
 def test_refresh_rejection_and_loss_of_current_head(local, monkeypatch):

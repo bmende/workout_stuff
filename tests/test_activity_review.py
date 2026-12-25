@@ -167,9 +167,9 @@ def test_cli_deterministic_offline_and_read_only(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(Store, 'migrate', unexpected)
     monkeypatch.setattr(Store, 'connection', unexpected)
     args = ['--data-dir', str(directory), 'review-activity', str(activity)]
-    assert main(args) == 0
+    assert main([*args, '--json']) == 0
     first = capsys.readouterr()
-    assert main(args) == 0
+    assert main([*args, '--json']) == 0
     assert first == capsys.readouterr()
     assert json.loads(first.out)['canonical']['activity_id'] == activity and first.err == ''
     assert sha256(store.path.read_bytes()).hexdigest() == original

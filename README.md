@@ -220,21 +220,31 @@ Run `coaching init` to migrate an existing store, then use local source and asse
 
 ```sh
 coaching matches assess SOURCE_ID
-coaching matches list --source SOURCE_ID --text
-coaching matches show ASSESSMENT_ID --text
+coaching matches list --source SOURCE_ID
+coaching matches show ASSESSMENT_ID
 ```
 
-These commands return JSON by default for scripts. Add `--text` for readable tables:
-`list` summarizes pairs with local source IDs, providers, measurement differences,
-confidence and decision status; `show` explains one pair's agreements, evidence gaps,
-and hard contradictions. Differences are candidate minus source; an unavailable
-comparison is not a contradiction. `list --history --text` shows immutable assessments
-instead of current pair assessments. Neither view refreshes evidence or creates links.
+`list` and `show` display readable tables by default; use `--json` for scripts.
+`--text` remains an alias for the default and cannot be combined with `--json`.
+`assess` continues to return JSON. `list` shows each pair's local source IDs,
+providers, start and end times, measurement differences, confidence, and decision.
+`show` compares start, end, elapsed time, distance, and sport side by side and
+explains agreements, evidence gaps, and hard contradictions. Times use
+`America/New_York` by default (change `[display] timezone` or `COACHING_TIMEZONE`)
+and include the date and UTC offset, including across daylight-saving transitions.
+Both tables show measurements from the assessment's saved evidence. An end marked
+`(derived)` comes from recorded start and elapsed time; the tables do not fill in
+missing ends. Optional titles come from the current retained, identity-checked Strava
+summary, so a title may change even in history. Titles are bounded, omitted when
+unsafe, and do not affect matching or confirmation tokens. COROS titles are not shown.
+Differences are candidate minus source; an unavailable comparison is not a
+contradiction. `list --history` shows immutable assessments instead of current pair
+assessments. Neither view refreshes evidence or creates links.
 Summary-only results are provisional. To normalize a retained input offline, see
 `coaching evidence buildlocal --help`.
 
 ```sh
-coaching matches confirm ASSESSMENT_ID --text             # preview only
+coaching matches confirm ASSESSMENT_ID                    # preview only
 coaching matches confirm ASSESSMENT_ID --apply PREVIEW_TOKEN
 coaching matches reject ASSESSMENT_ID                     # preview only
 coaching matches unlink SOURCE_ID --replacement SOURCE_ID # only when replacing the primary
@@ -242,8 +252,9 @@ coaching matches primary ACTIVITY_ID --source SOURCE_ID   # explicitly change th
 ```
 
 The confirmation preview shows whether it would create or attach to a canonical
-activity, the resulting primary and saved values, and the preview token. `--text`
-only changes the display. To apply deliberately, repeat the same action and
+activity, the resulting primary and saved values, and the preview token. Use `--json`
+for JSON; `--text` is a compatibility alias for tables. These flags only change the display.
+To apply deliberately, repeat the same action and
 options with `--apply PREVIEW_TOKEN` after reviewing the output. `confirm`
 accepts `--primary SOURCE_ID` only for a new canonical;
 attachments never change existing values. `unlink` needs no replacement when removing a
@@ -253,12 +264,13 @@ for stale previews, rejection history, and totals.
 ## Review a canonical activity
 
 ```sh
-coaching review-activity ACTIVITY_ID --text
+coaching review-activity ACTIVITY_ID
 ```
 
-Use the local canonical activity ID in an existing, migrated store. JSON remains
-the default; `--text` presents the frozen summary, primary source, individual
-source observations and detailed metrics in labeled tables. Both views keep
+Use the local canonical activity ID in an existing, migrated store. Tables are the
+default; use `--json` for JSON or `--text` as an explicit table alias. The tables
+present the frozen summary, primary source, individual source observations and detailed
+metrics. Both views keep
 saved values and per-field provenance separate from linked-source observations
 and show each source's selected local evidence and any
 comparable disagreements without changing the canonical summary. Strava moving time,

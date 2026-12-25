@@ -107,9 +107,9 @@ def test_confirmed_detailed_metrics_are_separate_offline_and_read_only(store, mo
     monkeypatch.setattr(Store, 'migrate', forbidden)
     args = ['--data-dir', str(store.path.parent), 'review-activity', str(activity)]
     monkeypatch.setenv('COACHING_CONFIG_PATH', str(store.path.parent / 'missing-config'))
-    assert main(args) == 0
+    assert main([*args, '--json']) == 0
     first = capsys.readouterr()
-    assert main(args) == 0 and capsys.readouterr() == first
+    assert main([*args, '--json']) == 0 and capsys.readouterr() == first
     assert first.err == ''
     report = json.loads(first.out)
     assert report['canonical']['source_ids'] == [strava, coros]
@@ -150,7 +150,8 @@ def test_confirmed_detailed_metrics_are_separate_offline_and_read_only(store, mo
                   'Record coverage', '127.5 bpm', 'Lap 1', 'Disagreements with frozen values'):
         assert label in text.out
     assert main([*args, '--text']) == 0 and capsys.readouterr() == text
-    assert main(args) == 0 and capsys.readouterr() == first
+    assert main(args) == 0 and capsys.readouterr() == text
+    assert main([*args, '--json']) == 0 and capsys.readouterr() == first
     for out in (first.out, text.out):
         assert all(secret not in out for secret in (PRIVATE, 'latlng', '12.345678', '123456789',
                                                     str(target), target.name, 'private-label'))

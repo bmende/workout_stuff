@@ -12,6 +12,17 @@ from coaching.match_service import assess
 from coaching.storage import Store
 
 
+@pytest.mark.parametrize('command', [
+    ['matches', 'list'], ['matches', 'show', '1'],
+    ['matches', 'confirm', '1'], ['review-activity', '1'],
+])
+def test_output_flags_are_mutually_exclusive(command, capsys):
+    with pytest.raises(SystemExit) as error:
+        main([*command, '--text', '--json'])
+    assert error.value.code == 2
+    assert capsys.readouterr().err
+
+
 def test_numeric_display_preserves_exact_preview_values():
     from coaching.review_text import _number
 
@@ -49,7 +60,7 @@ def test_match_text_tables_are_offline_deterministic_and_read_only(store, capsys
         return out.out
 
     args = ('list', '--history', '--source', str(source), '--limit', '2')
-    original = run(*args)
+    original = run(*args, '--json')
     assert json.loads(original) == listing(store, source=source, limit=2)
     listed = run(*args, '--text')
     assert 'Match assessment history' in listed and 'Next page' in listed
@@ -57,16 +68,18 @@ def test_match_text_tables_are_offline_deterministic_and_read_only(store, capsys
                   'Confidence'):
         assert label in listed
     assert listed == run(*args, '--text')
-    assert original == run(*args)
+    assert listed == run(*args)
+    assert original == run(*args, '--json')
     assert 'Current match assessments' in run('list', '--text')
     assert 'No match assessments found' in run('list', '--source', '99999', '--text')
 
-    original = run('show', str(ids[conflict]))
+    original = run('show', str(ids[conflict]), '--json')
     assert json.loads(original) == show(store, ids[conflict])
     contradicted = run('show', str(ids[conflict]), '--text')
     assert 'Heart rate disagrees in compared samples' in contradicted
     assert 'Hard contradictions' in contradicted and 'conflicting_heart_rate' not in contradicted
-    assert original == run('show', str(ids[conflict]))
+    assert contradicted == run('show', str(ids[conflict]))
+    assert original == run('show', str(ids[conflict]), '--json')
     missing = run('show', str(ids[sparse]), '--text')
     assert 'Provisional: Yes' in missing
     assert 'Elapsed time missing on one or both sides' in missing
@@ -74,11 +87,12 @@ def test_match_text_tables_are_offline_deterministic_and_read_only(store, capsys
     assert 'Unavailable' in missing
 
     args = ('confirm', str(ids[agreement]), '--primary', str(source))
-    original = run(*args)
+    original = run(*args, '--json')
     preview = run(*args, '--text')
     token = json.loads(original)['preview_token']
     assert token == preview.split('Preview token: ')[1].splitlines()[0]
-    assert preview == run(*args, '--text') and original == run(*args)
+    assert preview == run(*args, '--text') == run(*args)
+    assert original == run(*args, '--json')
     assert 'preview — no changes made' in preview and 'create a new canonical activity' in preview
     assert f'Primary source: Strava #{source}' in preview
     assert '--apply PREVIEW_TOKEN' in preview and '600 m' in preview
@@ -86,7 +100,7 @@ def test_match_text_tables_are_offline_deterministic_and_read_only(store, capsys
 
     # Deliberate application accepts the same token in either output mode.
     assert 'Match confirmation: Applied' in run(*args, '--apply', token, '--text')
-    receipt = json.loads(run(*args, '--apply', token))
+    receipt = json.loads(run(*args, '--apply', token, '--json'))
     assert receipt['replayed'] is True
 
     extra = coro(store, 'extra')

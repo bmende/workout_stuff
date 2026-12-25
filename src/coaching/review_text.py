@@ -1,9 +1,11 @@
-"""Terminal views of bounded local review results. Never render arbitrary strings."""
+"""Terminal views of bounded local review results and sanitized activity titles."""
 
 import re
 from datetime import UTC, datetime
 from math import isfinite
+from zoneinfo import ZoneInfo
 
+from .config import DEFAULT_TIMEZONE
 from .match_decisions import valid_token
 from .match_service import _id
 
@@ -220,7 +222,23 @@ def _delta(match, key):
     return _number(match.get("residuals", {}).get(key), _DELTAS[key][1], signed=True)
 
 
-def match_list_text(result, *, history=False):
+def _activity_times(activity, timezone):
+    def local(key):
+        value = activity.get(key)
+        if value is None:
+            return _MISSING
+        try:
+            return datetime.fromisoformat(value).astimezone(timezone).isoformat(sep=' ')
+        except (OverflowError, ValueError):
+            return _MISSING
+
+    start, end = local('start_utc'), local('end_utc')
+    if end != _MISSING and activity.get('end_derived'):
+        end += ' (derived)'
+    return start, end
+
+
+def match_list_text(result, *, history=False, timezone=None):
     lines = ["Match assessment history" if history else "Current match assessments"]
     if result.get("status") == "migration_required":
         return "\n".join(
@@ -228,67 +246,60 @@ def match_list_text(result, *, history=False):
         )
     if not result["assessments"]:
         return "\n".join([*lines, "No match assessments found."])
-    rows = []
+    timezone = timezone or ZoneInfo(DEFAULT_TIMEZONE)
+    lines.append(f"Activity times: {timezone.key} (UTC offsets shown)")
     for match in result["assessments"]:
-        conflicts = _match_reasons(match, "contradictions")
+        conflicts = len(_match_reasons(match, "contradictions"))
         status = _label(match["decision"]["status"], _DECISIONS)
-        rows.append(
-            (
-                _local(match["id"]),
-                *_pair(match),
-                *(_delta(match, key) for key in ("utc_start_s", "elapsed_s", "total_distance_m")),
-                _label(match["confidence"], _CONFIDENCE)
-                + (" (prov.)" if match["provisional"] else ""),
-                status,
-                str(len(conflicts)) if conflicts else "None",
-            )
-        )
-    lines += _table(
-        (
-            "ID",
-            "Source",
-            "Candidate",
-            "Start diff.",
-            "Elapsed diff.",
-            "Distance diff.",
-            "Confidence",
-            "Decision",
-            "Conflicts",
-        ),
-        rows,
-    )
+        confidence = _label(match["confidence"], _CONFIDENCE)
+        if match["provisional"]:
+            confidence += " (prov.)"
+        lines += [
+            "",
+            f"{_local(match['id'])}  Confidence: {confidence}  |  Decision: {status}",
+            f"  Start diff.: {_delta(match, 'utc_start_s')}"
+            f"  |  Elapsed diff.: {_delta(match, 'elapsed_s')}"
+            f"  |  Distance diff.: {_delta(match, 'total_distance_m')}",
+        ]
+        if conflicts:
+            lines.append(f"  Conflicts: {conflicts}")
+        for role, source, activity in zip(
+            ("Source", "Candidate"), _pair(match), match["activities"], strict=True
+        ):
+            start, end = _activity_times(activity, timezone)
+            title = f" | Title: {activity['title']}" if activity.get('title') else ""
+            lines += [f"  {role}: {source}{title}", f"    Start: {start}  |  End: {end}"]
     lines += [
+        "",
         "Differences are candidate minus source; unavailable means no comparable value.",
-        "Prov. = provisional. Inspect a pair: coaching matches show ASSESSMENT_ID --text",
+        "Prov. = provisional. Inspect a pair: coaching matches show ASSESSMENT_ID",
     ]
     if _id(result.get("next_before")):
         lines.append(f"Next page: repeat with --before {result['next_before']}.")
     return "\n".join(lines)
 
 
-def _match_lines(match):
+def _match_lines(match, *, timezone=None):
     lines = [f"Assessment {_local(match['id'])}"]
     links = match.get("canonical_ids")
     activity_labels = [_MISSING, _MISSING] if links is None else [
         _local(link) if link is not None else "Not linked" for link in links
     ]
-    sports = match.get("sports") or [None, None]
-    subtypes = match.get("subtypes") or [None, None]
-    lines += _table(
-        ("Pair role", "Local source", "Sport", "Subtype", "Activity at assessment"),
-        [
-            (
-                role,
-                source,
-                _label(sports[index], _SPORTS),
-                _label(subtypes[index], _SUBTYPES),
-                activity_labels[index],
-            )
-            for index, (role, source) in enumerate(
-                zip(("Source", "Candidate"), _pair(match), strict=True)
-            )
-        ],
-    )
+    if timezone is not None:
+        lines += _activity_lines(match, timezone, activity_labels)
+    else:
+        sports = match.get("sports") or [None, None]
+        subtypes = match.get("subtypes") or [None, None]
+        lines += _table(
+            ("Pair role", "Local source", "Sport", "Subtype", "Activity at assessment"),
+            [
+                (role, source, _label(sport, _SPORTS), _label(subtype, _SUBTYPES), activity)
+                for role, source, sport, subtype, activity in zip(
+                    ("Source", "Candidate"), _pair(match), sports, subtypes, activity_labels,
+                    strict=True,
+                )
+            ],
+        )
     lines += [
         "",
         f"Confidence: {_label(match['confidence'], _CONFIDENCE)}"
@@ -337,12 +348,27 @@ def _match_lines(match):
     return lines
 
 
-def match_text(match):
-    lines = _match_lines(match)
+def _activity_lines(match, timezone, activity_labels):
+    source, candidate = match['activities']
+    starts, ends = zip(*(_activity_times(item, timezone) for item in (source, candidate)),
+                       strict=True)
+    rows = [('Local source', *_pair(match)), ('Start', *starts), ('End', *ends)]
+    for label, key, unit in (('Elapsed', 'elapsed_s', 's'), ('Distance', 'distance_m', 'm')):
+        rows.append((label, *(_number(item.get(key), unit) for item in (source, candidate))))
+    for label, key, choices in (('Sport', 'sport', _SPORTS), ('Subtype', 'subtype', _SUBTYPES)):
+        rows.append((label, *(_label(item.get(key), choices) for item in (source, candidate))))
+    rows.append(('Current title', *(item.get('title') or _MISSING for item in (source, candidate))))
+    rows.append(('Canonical link', *activity_labels))
+    return [f'Assessment evidence times: {timezone.key} (UTC offsets shown)',
+            *_table(('Activity field', 'Source', 'Candidate'), rows)]
+
+
+def match_text(match, *, timezone=None):
+    lines = _match_lines(match, timezone=timezone or ZoneInfo(DEFAULT_TIMEZONE))
     status = match["decision"]["status"]
     lines += ["", f"Current decision: {_label(status, _DECISIONS)}"]
     if status in ("undecided", "reopened_evidence_changed") and _id(match["id"]):
-        lines.append(f"Preview only: coaching matches confirm {match['id']} --text")
+        lines.append(f"Preview only: coaching matches confirm {match['id']}")
     elif status in ("reassessment_required", "withdrawn"):
         lines.append("Inspect current evidence and reassess before deciding.")
     return "\n".join(lines)

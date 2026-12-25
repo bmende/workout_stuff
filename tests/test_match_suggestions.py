@@ -176,7 +176,7 @@ def test_limits_malformed_input_and_match_cli_redacts_private_output(store, caps
     args = ["--data-dir", str(cli_dir), "matches"]
     assert main([*args, "assess", str(source)]) == 0
     outcome = json.loads(capsys.readouterr().out)
-    assert main([*args, "show", str(outcome["assessments"][0]["id"])]) == 0
+    assert main([*args, "show", str(outcome["assessments"][0]["id"]), "--json"]) == 0
     capture = capsys.readouterr()
     assert "hidden" not in capture.out + capture.err and "synthetic-coro" not in capture.out
     result = json.loads(capture.out)
