@@ -1,0 +1,101 @@
+import json
+import socket
+
+import pytest
+from _evidence_support import START
+from _evidence_support import store as store
+from test_match_suggestions import SECRET, coro, strava
+
+from coaching.cli import main
+from coaching.match_output import listing, show
+from coaching.match_service import assess
+from coaching.storage import Store
+
+
+def test_numeric_display_preserves_exact_preview_values():
+    from coaching.review_text import _number
+
+    assert _number(123.4567, 'm') == '123.4567 m'
+    assert _number(0.00001, 'm') == '1e-05 m'
+    assert _number(600.0, 'm') == '600 m'
+    assert _number(0.00001, signed=True) == '+1e-05'
+
+
+def test_match_text_tables_are_offline_deterministic_and_read_only(store, capsys, monkeypatch):
+    source, _ = strava(store, fresh=True)
+    agreement = coro(store, 'match')
+    conflict = coro(store, 'conflict', different=True)
+    sparse = store.upsert_source('coros', 'synthetic-sparse', {}, sport='2', started_at_utc=START)
+    ids = {item['candidate_id']: item['id'] for item in assess(store, source)['assessments']}
+    path = store.path.with_name('coaching.sqlite3')
+    store.path.rename(path)
+    store = Store(path)
+    monkeypatch.setenv('COACHING_CONFIG_PATH', str(path.parent / 'missing-config'))
+    before = path.read_bytes()
+
+    def forbidden(*args, **kwargs):
+        pytest.fail('local review attempted network access')
+
+    monkeypatch.setattr(socket, 'socket', forbidden)
+    base = ['--data-dir', str(store.path.parent), 'matches']
+
+    def run(*args):
+        assert main([*base, *args]) == 0
+        out = capsys.readouterr()
+        assert not out.err
+        assert all(private not in out.out for private in (
+            SECRET, 'synthetic-coro-', 'synthetic-sparse', str(store.path.parent), '\x1b',
+        ))
+        return out.out
+
+    args = ('list', '--history', '--source', str(source), '--limit', '2')
+    original = run(*args)
+    assert json.loads(original) == listing(store, source=source, limit=2)
+    listed = run(*args, '--text')
+    assert 'Match assessment history' in listed and 'Next page' in listed
+    for label in ('Start diff.', 'Elapsed diff.', 'Distance diff.', 'Strava', 'COROS',
+                  'Confidence'):
+        assert label in listed
+    assert listed == run(*args, '--text')
+    assert original == run(*args)
+    assert 'Current match assessments' in run('list', '--text')
+    assert 'No match assessments found' in run('list', '--source', '99999', '--text')
+
+    original = run('show', str(ids[conflict]))
+    assert json.loads(original) == show(store, ids[conflict])
+    contradicted = run('show', str(ids[conflict]), '--text')
+    assert 'Heart rate disagrees in compared samples' in contradicted
+    assert 'Hard contradictions' in contradicted and 'conflicting_heart_rate' not in contradicted
+    assert original == run('show', str(ids[conflict]))
+    missing = run('show', str(ids[sparse]), '--text')
+    assert 'Provisional: Yes' in missing
+    assert 'Elapsed time missing on one or both sides' in missing
+    assert 'Hard contradictions:\n  - None reported' in missing
+    assert 'Unavailable' in missing
+
+    args = ('confirm', str(ids[agreement]), '--primary', str(source))
+    original = run(*args)
+    preview = run(*args, '--text')
+    token = json.loads(original)['preview_token']
+    assert token == preview.split('Preview token: ')[1].splitlines()[0]
+    assert preview == run(*args, '--text') and original == run(*args)
+    assert 'preview — no changes made' in preview and 'create a new canonical activity' in preview
+    assert f'Primary source: Strava #{source}' in preview
+    assert '--apply PREVIEW_TOKEN' in preview and '600 m' in preview
+    assert store.path.read_bytes() == before
+
+    # Deliberate application accepts the same token in either output mode.
+    assert 'Match confirmation: Applied' in run(*args, '--apply', token, '--text')
+    receipt = json.loads(run(*args, '--apply', token))
+    assert receipt['replayed'] is True
+
+    extra = coro(store, 'extra')
+    attach = next(item['id'] for item in assess(store, source)['assessments']
+                  if item['candidate_id'] == extra)
+    before = path.read_bytes()
+    preview = run('confirm', str(attach), '--text')
+    assert f"attach to canonical activity #{receipt['activity_id']}" in preview
+    assert 'Existing primary and saved values stay unchanged' in preview
+    assert f'Primary source: Strava #{source}' in preview
+    assert 'Currently linked:' in preview
+    assert path.read_bytes() == before

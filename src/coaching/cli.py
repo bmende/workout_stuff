@@ -67,7 +67,11 @@ class _CommandChoices(dict):
 
 
 def parser() -> argparse.ArgumentParser:
-    result = argparse.ArgumentParser(prog="coaching", description="Private local activity review")
+    result = argparse.ArgumentParser(
+        prog="coaching", description="Private local activity review",
+        epilog="Use --text on matches list/show/confirm or review-activity for readable tables "
+               "instead of the default JSON.",
+    )
     result.add_argument(
         "--data-dir", type=Path, help="private data directory (default: COACHING_DATA_DIR)"
     )

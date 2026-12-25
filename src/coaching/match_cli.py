@@ -13,6 +13,7 @@ from .match_decisions import review, valid_token
 from .match_output import current_listing, listing, show
 from .match_service import MAX_CANDIDATES, MatchError, _id, assess
 from .match_work import DEFAULT_SOURCES, drain_matching, work_status
+from .review_text import activity_text, confirmation_text, match_list_text, match_text
 from .storage import Store
 
 _PUBLIC_EVIDENCE_LIMITATIONS = frozenset({
@@ -89,6 +90,13 @@ def add_arguments(sub):
         else:
             parser.set_defaults(option=None)
 
+        if action == 'confirm':
+            confirm_parser = parser
+
+    for parser in (activity, listing_parser, show_parser, confirm_parser):
+        parser.add_argument('--text', action='store_true',
+                            help='show readable tables (default: JSON)')
+
     evidence = sub.add_parser("evidence", help="normalize selected retained local inputs")
     evidence.error = _LocalParser.error.__get__(evidence)
     actions = evidence.add_subparsers(dest="evidence_action", required=True,
@@ -108,6 +116,7 @@ def run(args):
         settings = Settings.from_environment(load_provider_credentials=False)
         store = Store(args.data_dir.expanduser() / settings.database_path.name
                       if args.data_dir else settings.database_path)
+        text = getattr(args, 'text', False)
         if args.command == "review-activity":
             output = review_activity(store, args.id)
         elif args.command == "evidence" and args.evidence_action == "reprocess-strava":
@@ -133,13 +142,24 @@ def run(args):
             output = work_status(store, limit=args.limit, after=args.after)
         elif args.match_action == 'list':
             reader = listing if args.history else current_listing
-            output = reader(store, limit=args.limit, before=args.before, source=args.source)
+            output = reader(store, limit=args.limit, before=args.before, source=args.source,
+                            text_details=text)
         elif args.match_action == "show":
-            output = show(store, args.id)
+            output = show(store, args.id, text_details=text)
         else:
-            output = review(store, args.match_action, args.id, option=args.option, apply=args.apply)
-        print(json.dumps(output, ensure_ascii=True, allow_nan=False,
-                         sort_keys=args.command == "review-activity"))
+            output = review(store, args.match_action, args.id, option=args.option, apply=args.apply,
+                            text_details=text)
+        if not text:
+            print(json.dumps(output, ensure_ascii=True, allow_nan=False,
+                             sort_keys=args.command == "review-activity"))
+        elif args.command == 'review-activity':
+            print(activity_text(output))
+        elif args.match_action == 'list':
+            print(match_list_text(output, history=args.history))
+        elif args.match_action == 'show':
+            print(match_text(output))
+        else:
+            print(confirmation_text(output))
         return 0
     except MatchError as exc:
         # MatchError messages are fixed, local diagnostics without interpolated inputs.

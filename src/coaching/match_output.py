@@ -84,7 +84,27 @@ def _view(row, details=False):
     return view
 
 
-def show(store, assessment_id):
+def text_context(db, row):
+    """Read local provider labels and text-only reasons in the assessment snapshot."""
+    providers = []
+    for key in ('source_id', 'candidate_id'):
+        record = matching._source(db, row[key])
+        providers.append(record[0] if record and record[0] in ('strava', 'coros') else None)
+    return {'providers': providers, **_text_reasons(row)}
+
+
+def _text_reasons(row):
+    # Legacy JSON filtering omits the suffix used by these stored reasons.
+    # Recover only the known codes for text; never change the default JSON schema.
+    result = _object(row['payload'])
+    known = {f'{prefix}_{key}_residual'
+             for prefix in ('large', 'moderate') for key in _RESIDUALS}
+    return {f'text_{group}': [code for code in result[group]
+                             if isinstance(code, str) and code in known]
+            for group in ('limitations', 'contradictions') if isinstance(result.get(group), list)}
+
+
+def show(store, assessment_id, *, text_details=False):
     if not _id(assessment_id):
         raise MatchError("Invalid local assessment ID")
     with _namespace(store, store.path.parent) as namespace, namespace.connection() as db:
@@ -93,10 +113,11 @@ def show(store, assessment_id):
                          (assessment_id,)).fetchone()
         if row is None:
             raise MatchError("Local assessment not found")
-        return dict(**_view(row, details=True), decision=decision_status(db, row))
+        context = text_context(db, row) if text_details else {}
+        return dict(**_view(row, details=True), decision=decision_status(db, row), **context)
 
 
-def listing(store, *, limit=20, before=None, source=None):
+def listing(store, *, limit=20, before=None, source=None, text_details=False):
     if (type(limit) is not int or not 1 <= limit <= MAX_LIST
             or any(n is not None and not _id(n) for n in (before, source))):
         raise MatchError("Invalid assessment list bounds")
@@ -113,12 +134,14 @@ def listing(store, *, limit=20, before=None, source=None):
         rows = db.execute(f"SELECT {_COLUMNS} FROM match_assessments {predicate} "
                           "ORDER BY id DESC LIMIT ?", (*args, limit + 1)).fetchall()
         cache = {}
-        return dict(assessments=[dict(**_view(row), decision=decision_status(db, row, cache))
+        return dict(assessments=[dict(**_view(row, details=text_details),
+                                      decision=decision_status(db, row, cache),
+                                      **(text_context(db, row) if text_details else {}))
                                  for row in rows[:limit]],
                     next_before=rows[limit - 1]["id"] if len(rows) > limit else None)
 
 
-def current_listing(store, *, limit=20, before=None, source=None):
+def current_listing(store, *, limit=20, before=None, source=None, text_details=False):
     if (type(limit) is not int or not 1 <= limit <= MAX_LIST
             or any(n is not None and not _id(n) for n in (before, source))):
         raise MatchError('Invalid assessment list bounds')
@@ -164,7 +187,9 @@ def current_listing(store, *, limit=20, before=None, source=None):
                                                        'no_current_input'),
                                      processing_reason=processing_reason))
             current &= _object(row['payload']).get('canonical_ids') == links
-            view = _view(row)
+            view = _view(row, details=text_details)
+            if text_details:
+                view.update(text_context(db, row))
             active = bool(row['active'])
             view['historical'] = not (current and active)
             if (not current or not active) and decision['status'] in (

@@ -338,7 +338,7 @@ def _receipt(db, action, subject, option, token):
     return row["activity_id"], row["id"]
 
 
-def review(store, action, subject, *, option=None, apply=None):
+def review(store, action, subject, *, option=None, apply=None, text_details=False):
     """Read-only unless given the token from a matching preview in this store."""
     if (action not in _ROLES or not _id(subject) or (option is not None and not _id(option))
             or (action == "reject" and option is not None)
@@ -357,6 +357,12 @@ def review(store, action, subject, *, option=None, apply=None):
         nonce = db.execute("SELECT nonce FROM match_review_identity WHERE id=1").fetchone()[0]
         token = _digest(["local-review-v1", nonce, matching.RULES_VERSION, reviewed, guard])
         if apply is None:
+            if text_details and action == 'confirm':
+                from .match_output import text_context
+
+                row = _assessment(db, subject)
+                context = text_context(db, {**dict(row), 'payload': row['result_json']})
+                reviewed = {**reviewed, 'assessment': {**reviewed['assessment'], **context}}
             return dict(**reviewed, preview_token=token)
         if not compare_digest(apply, token):
             raise MatchError("Preview is stale; review current values before applying")

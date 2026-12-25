@@ -140,8 +140,20 @@ def test_confirmed_detailed_metrics_are_separate_offline_and_read_only(store, mo
     lap, = fit['laps']
     assert lap['source_metrics']['total_distance'] == dict(unit='m', value=15)
     assert lap['observed_intervals']['fields'] == fields
-    assert all(secret not in first.out for secret in (PRIVATE, 'latlng', '12.345678', '123456789',
-                                                      str(target), target.name, 'private-label'))
+    assert main([*args, '--text']) == 0
+    text = capsys.readouterr()
+    assert not text.err
+    for label in ('frozen summary', 'Primary source: None set', 'Provenance', '999 m',
+                  'Observations: Unavailable', 'Strava stream metrics (unweighted samples)',
+                  'Device reported', '150 bpm', 'Incompatible or downsampled stream',
+                  'COROS FIT acquisition #17', 'FIT metrics (interval-weighted)',
+                  'Record coverage', '127.5 bpm', 'Lap 1', 'Disagreements with frozen values'):
+        assert label in text.out
+    assert main([*args, '--text']) == 0 and capsys.readouterr() == text
+    assert main(args) == 0 and capsys.readouterr() == first
+    for out in (first.out, text.out):
+        assert all(secret not in out for secret in (PRIVATE, 'latlng', '12.345678', '123456789',
+                                                    str(target), target.name, 'private-label'))
     assert all(path.read_bytes() == content for path, content in before)
     assert not (store.path.parent / '.writer.lock').exists()
 

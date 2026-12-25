@@ -220,24 +220,32 @@ Run `coaching init` to migrate an existing store, then use local source and asse
 
 ```sh
 coaching matches assess SOURCE_ID
-coaching matches list --source SOURCE_ID
-coaching matches show ASSESSMENT_ID
+coaching matches list --source SOURCE_ID --text
+coaching matches show ASSESSMENT_ID --text
 ```
 
-Assessment is deliberate and offline. List and show display historical results alongside
-current decision status; they don't refresh evidence or create links. Summary-only results
-are provisional. To normalize a retained input offline, see `coaching evidence buildlocal --help`.
+These commands return JSON by default for scripts. Add `--text` for readable tables:
+`list` summarizes pairs with local source IDs, providers, measurement differences,
+confidence and decision status; `show` explains one pair's agreements, evidence gaps,
+and hard contradictions. Differences are candidate minus source; an unavailable
+comparison is not a contradiction. `list --history --text` shows immutable assessments
+instead of current pair assessments. Neither view refreshes evidence or creates links.
+Summary-only results are provisional. To normalize a retained input offline, see
+`coaching evidence buildlocal --help`.
 
 ```sh
-coaching matches confirm ASSESSMENT_ID                    # preview only
+coaching matches confirm ASSESSMENT_ID --text             # preview only
 coaching matches confirm ASSESSMENT_ID --apply PREVIEW_TOKEN
 coaching matches reject ASSESSMENT_ID                     # preview only
 coaching matches unlink SOURCE_ID --replacement SOURCE_ID # only when replacing the primary
 coaching matches primary ACTIVITY_ID --source SOURCE_ID   # explicitly change the primary
 ```
 
-For each action, repeat the same command and options with `--apply PREVIEW_TOKEN` after
-reviewing the output. `confirm` accepts `--primary SOURCE_ID` only for a new canonical;
+The confirmation preview shows whether it would create or attach to a canonical
+activity, the resulting primary and saved values, and the preview token. `--text`
+only changes the display. To apply deliberately, repeat the same action and
+options with `--apply PREVIEW_TOKEN` after reviewing the output. `confirm`
+accepts `--primary SOURCE_ID` only for a new canonical;
 attachments never change existing values. `unlink` needs no replacement when removing a
 non-primary or the last source. See the [decision and lifecycle guide](docs/acquisition-progress.md#schema-11-guarded-match-decisions-and-canonical-lifecycle)
 for stale previews, rejection history, and totals.
@@ -245,12 +253,14 @@ for stale previews, rejection history, and totals.
 ## Review a canonical activity
 
 ```sh
-coaching review-activity ACTIVITY_ID
+coaching review-activity ACTIVITY_ID --text
 ```
 
-Use the local canonical activity ID in an existing, migrated store. The JSON keeps
-its saved summary and per-field provenance separate from observations made from
-explicitly linked sources. It shows each source's selected local evidence and any
+Use the local canonical activity ID in an existing, migrated store. JSON remains
+the default; `--text` presents the frozen summary, primary source, individual
+source observations and detailed metrics in labeled tables. Both views keep
+saved values and per-field provenance separate from linked-source observations
+and show each source's selected local evidence and any
 comparable disagreements without changing the canonical summary. Strava moving time,
 COROS FIT timer time, and projected timer values of unverified meaning are not
 interchangeable. Missing values are not filled in. Standalone activities can have no
