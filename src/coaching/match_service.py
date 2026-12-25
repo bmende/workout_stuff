@@ -34,6 +34,8 @@ class Input:
     fingerprint: str
     data: dict
     limitations: tuple[str, ...] = ()
+    identity_input_digest: str | None = None
+    identity_limitations: tuple[str, ...] = ()
 
     def refs(self):
         return self.normalized, self.summary, self.fingerprint
@@ -72,8 +74,25 @@ def _metadata(start=None, end=None, elapsed=None, timer=None, distance=None,
                 time_s=[], state_intervals=[])
 
 
+def _valid_states(states, duration):
+    if not isinstance(states, list) or len(states) > MAX_POINTS + 2:
+        return False
+    last = 0
+    for item in states:
+        if not isinstance(item, list) or len(item) != 3:
+            return False
+        left, right, state = item
+        if (_number(left) is None or left != last or _number(right) is None
+                or not left < right <= duration + .000001
+                or state not in ("active", "paused", "unknown")):
+            return False
+        last = right
+    return abs(last - duration) <= .000001
+
+
 def _detail(row, provider):
-    m = _object(row["payload"]).get("matching")
+    payload = _object(row["payload"])
+    m = payload.get("matching")
     if not isinstance(m, dict) or row["rules_version"] != NORMALIZATION_RULES:
         return None
     start, end = (_timestamp(m.get(k)) for k in ("start_utc", "end_utc"))
@@ -89,19 +108,7 @@ def _detail(row, provider):
     if (not isinstance(times, list) or len(times) > MAX_POINTS
             or any(_number(t, high=duration + .000001) is None for t in times)
             or any(a >= b for a, b in zip(times, times[1:], strict=False))
-            or not isinstance(states, list) or len(states) > MAX_POINTS + 2):
-        return None
-    last = 0
-    for item in states:
-        if not isinstance(item, list) or len(item) != 3:
-            return None
-        left, right, state = item
-        if (_number(left) is None or left != last or _number(right) is None
-                or not left < right <= duration + .000001
-                or state not in ("active", "paused", "unknown")):
-            return None
-        last = right
-    if abs(last - duration) > .000001:
+            or not _valid_states(states, duration)):
         return None
     data = _metadata(start, end, elapsed, _number(m.get("timer_or_moving_s"), high=elapsed),
                      _number(m.get("distance_m")), sport, subtype,
@@ -122,7 +129,27 @@ def _detail(row, provider):
             return None
     except (ValueError, TypeError, RecursionError, UnicodeError):
         return None
-    return Input(row["id"], None, row["matching_fingerprint"], data)
+    data["trusted_bounds"] = True
+    conflict = ("strava_moving_time_conflict" if provider == "strava"
+                else "fit_timer_duration_conflict")
+    codes = payload.get("limitations")
+    limitations = []
+    recorded = None
+    if not isinstance(codes, list):
+        codes = []
+    if provider == "strava" and "conflicting_strava_sport" in codes:
+        data["conflicting_strava_sport"] = True
+    if conflict in codes:
+        limitations.append(conflict)
+        if _valid_states(payload.get("source_state_intervals"), duration):
+            recorded = data["identity_state_intervals"] = payload["source_state_intervals"]
+        else:
+            limitations.append("recorded_state_unusable")
+    # Both inputs live outside the legacy matching fingerprint used by decisions.
+    extra = [recorded, data.get("conflicting_strava_sport", False)]
+    digest = _digest(extra) if any(extra) else None
+    return Input(row["id"], None, row["matching_fingerprint"], data,
+                 identity_input_digest=digest, identity_limitations=tuple(limitations))
 
 
 def _selected_normalized(db, source, provider):
@@ -305,11 +332,16 @@ def _assess(db, source, *, limit=MAX_CANDIDATES, known=(), publish_generation=No
         b = _input(db, candidate, other)
         links = (link, other_link)
         result = compare(a.data, b.data, links)
-        result.update(canonical_ids=links, candidate_limit=limit, start_window_s=WINDOW_SECONDS,
+        # The historical input hashes remain decision keys. Guard the additional
+        # v2 comparison inputs separately so a rules update alone never reopens a rejection.
+        result.update(identity_input_digests=[a.identity_input_digest, b.identity_input_digest],
+                      canonical_ids=links, candidate_limit=limit, start_window_s=WINDOW_SECONDS,
                       sports=[a.data['sport'], b.data['sport']],
                       subtypes=[a.data['subtype'], b.data['subtype']])
         for prefix, item in (('source', a), ('candidate', b)):
-            result['limitations'].extend(f'{prefix}_{code}' for code in item.limitations)
+            result['limitations'].extend(
+                f'{prefix}_{code}' for code in (*item.limitations, *item.identity_limitations)
+            )
         if candidate in candidates and (
             (result['eligibility'] == 'eligible' and not result['plausible'])
             or 'normalized_evidence_unusable' in b.limitations

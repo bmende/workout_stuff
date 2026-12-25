@@ -68,6 +68,11 @@ def _current(db, row, cache=None):
     links, inputs = zip(*found, strict=True)
     fingerprints = tuple(item.fingerprint for item in inputs)
     fresh = fingerprints == (row["source_fingerprint"], row["candidate_fingerprint"])
+    if row["rules_version"] != "local-match-v1":
+        payload = row["payload"] if "payload" in row.keys() else row["result_json"]
+        fresh &= _object(payload).get("identity_input_digests") == [
+            item.identity_input_digest for item in inputs
+        ]
     return links, inputs, fresh, _evidence_key(pair, fingerprints)
 
 

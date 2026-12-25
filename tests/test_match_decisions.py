@@ -88,14 +88,22 @@ def test_meaningful_evidence_change_reassesses_rejection(store, pair):
     assert count(store, "source_links") == 0
 
 
-def test_rules_only_reassessment_preserves_visible_rejection(store, pair, monkeypatch):
-    source, candidate, ident = pair
-    execute(store, "reject", ident)
-    monkeypatch.setattr(match_service, "RULES_VERSION", "local-match-v2")
+def test_rules_only_reassessment_preserves_visible_rejection(store, monkeypatch):
+    source, _ = strava(store)
+    candidate = coro(store, "match")
+    with monkeypatch.context() as old:
+        old.setattr(match_service, "RULES_VERSION", "local-match-v1")
+        ident = assessment(store, source, candidate)
+        execute(store, "reject", ident)
+    query = 'SELECT * FROM match_assessments WHERE id=?'
+    with store.connection() as db:
+        before = tuple(db.execute(query, (ident,)).fetchone())
     current = assessment(store, source, candidate)
     assert current != ident
     for item in (ident, current):
         assert show(store, item)["decision"]["status"] == "rejected"
+    with store.connection() as db:
+        assert tuple(db.execute(query, (ident,)).fetchone()) == before
 
 
 @pytest.mark.parametrize("action", ["confirm", "reject"])
@@ -111,7 +119,7 @@ def test_confirm_apply_rejects_stale_preview(store, pair, monkeypatch, change, a
     if change == "evidence":
         refresh(store, source, distance=620)
     elif change == "rules":
-        monkeypatch.setattr(match_service, "RULES_VERSION", "local-match-v2")
+        monkeypatch.setattr(match_service, "RULES_VERSION", "local-match-future")
     elif change == "links":
         with store.connection() as db:
             db.execute("INSERT INTO source_links VALUES (?, ?, ?)", (source, activity, START))

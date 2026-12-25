@@ -83,11 +83,52 @@ Stream-only analysis is explicitly limited analysis, not original-FIT analysis.
 A comparison report accepts only explicit user-confirmed Strava and COROS IDs.
 It records acquisition time, coverage, limitations, and parser provenance while
 excluding credentials and raw samples; an unavailable FIT is named incomplete.
-Local match assessments are separate from comparison reports. They report signed
-metadata residuals (candidate minus source) and coverage-qualified absolute residuals
-for distance progression (m/s) and heart rate (bpm). Missing coverage is uncertainty,
-not disagreement. Confidence bands are heuristics, not probabilities. See the
-[matching rules](acquisition-progress.md#schema-10-bounded-local-match-suggestions).
+
+## Local match assessments
+
+`local-match-v2` can suggest High when both sources have trustworthy UTC bounds
+from validated detailed inputs and each of the start and end differences is at
+most 20 seconds, with no veto and no competing candidates or incomplete search.
+A Strava end derived from start plus elapsed time is part of that one timing
+check, not independent supporting evidence. Summary projections are not treated
+as trusted bounds. A close start with two available ends that do not pass the
+High timing check can suggest Medium; missing bounds or a start difference over
+20 seconds leave Low. Search ambiguity or caps reduce High to Medium. These
+bands are review heuristics, not probabilities or automatic link decisions.
+
+Known incompatible sports or subtypes, incompatible canonical links, and material
+comparable discrepancies veto a match. Known sport or subtype disagreements
+between the retained Strava summary and detail also veto a match. Metadata
+uses signed candidate-minus-source differences for display, and absolute
+differences for vetoes:
+more than 90 seconds in start, 120 seconds in end, the larger of 120 seconds or
+15% in elapsed time, or the larger of 300 m or 20% in total distance. Percentages
+use the larger reading. Like-for-like timer or moving totals use the larger of
+120 seconds or 25%; FIT timer and Strava moving time are not like-for-like.
+Missing subtype, GPS, or trace evidence is not a contradiction and does not cap
+High. GPS is not compared by these rules.
+
+Distance progression (m/s) and heart rate (bpm) are compared in full UTC-aligned
+10-second windows within a continuous valid run on each source. Windows cannot
+bridge missing samples, gaps over 10 seconds, or recorded state transitions;
+paused and unknown edges are excluded. Sample endpoints must be within 2 seconds
+of each UTC boundary and within 2 seconds across sources. If a provider's
+aggregate timer or moving total conflicts with its retained states, the pair's
+trace basis is **unverified recorded state (identity only)**: the conflicted side
+uses retained timer-running or moving intervals without changing its normalized
+active-training state or review metrics. Otherwise both use verified active state.
+
+Each channel reports its basis, whether a comparison ran, status, compared
+seconds, coverage, median and 75th-percentile absolute residuals, and exclusion
+counts. Coverage divides compared seconds by the larger elapsed window less that
+source's paused intervals on the comparison basis (unknown time stays in the
+baseline). A trace veto requires at least 60 compared seconds and 50% coverage:
+median at least 1.5 m/s or 18 bpm, or 75th percentile at least 3 m/s or 36 bpm,
+respectively. Below that coverage, residuals are descriptive only. No compared
+windows means no residual (`null`), not a measured zero. Historical assessments
+remain unchanged; reassess to apply the new rules.
+
+## Sport totals
 
 Sport totals count each active canonical once, keeping run, outdoor ride, virtual
 ride, e-bike ride, and unknown classes separate. `distance_m` sums known distances

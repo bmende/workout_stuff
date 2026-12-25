@@ -554,6 +554,42 @@ inspection below establishes a bounded supplemental summary. Full field-level
 combined analysis is beyond the summary-level review below. Scheduling
 configuration was preserved, not enabled, disabled or independently deployed.
 
+## Timing-led matching and actual trace verification
+
+`local-match-v2` replaces the earlier detailed-evidence-first confidence policy.
+Validated detailed start/end bounds within 20 seconds can support High unless
+contradictory evidence or unresolved candidate competition prevents it. Missing
+subtype or traces alone no longer caps confidence. A derived end is part of that
+single timing check, not independent corroboration. Explicit conflicting source
+sports remain a hard contradiction even when normalization reports unknown sport.
+These are heuristic bands, not probabilities or automatic link decisions.
+
+Identity trace comparison is separate from active training-time analysis. If a
+reported timer/moving total conflicts with recorded state intervals, validated
+recorded intervals can still support identity checks under the visible
+`unverified_recorded_state` basis. This never relabels normalized training state as
+active or changes workout metrics. Null samples, gaps, transitions and UTC endpoint
+alignment safeguards remain. Each channel reports whether comparison occurred,
+window counts, seconds, coverage, median/P75 residuals and exclusions; no comparison
+has null residuals, not a fabricated zero difference. Tests deliberately alter HR
+and distance traces to prove they veto timing-close pairs. Retained-state and source
+conflict digests independently protect assessment/preview freshness without changing
+legacy rejection identity keys.
+
+After independent review and a verified private backup, provider-free reassessment
+of the two saved pairs produced High for both. The corresponding earlier
+assessments were 13 and 15; their immutable history was preserved. Both HR and
+distance channels actually evaluated 248 windows / 2,480 seconds / 94.51% coverage
+for the first pair and 564 windows / 5,640 seconds / 98.91% for the second. Median
+and P75 residuals were zero in both channels for both pairs; this does not assert
+all individual windows were identical. Independent replay from exact referenced
+inputs matched the persisted comparison results. Four assessments were appended;
+normalized data and protected links, decisions, canonical ownership, scheduler
+state, quota and acquisition attempts were unchanged. No provider request or real
+link application occurred. Verification: 982 passed, two environment skips; review
+findings concerning source conflicts and fallback labeling were corrected and
+independently rechecked before reassessment.
+
 ## Explicit connection verification and isolated review check
 
 Ordinary `coaching status` remains offline and does not initialize or migrate the

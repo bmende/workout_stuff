@@ -61,7 +61,7 @@ def test_refresh_rejection_and_loss_of_current_head(local, monkeypatch):
     refresh()
     assert pair(store)['decision']['prior_rejection_id'] == receipt['decision_id']
     assert pair(store)['decision']['status'] == 'rejected'
-    monkeypatch.setattr(match_service, 'RULES_VERSION', 'local-match-v2')
+    monkeypatch.setattr(match_service, 'RULES_VERSION', 'local-match-future')
     assert pair(store)['assessment_status'] == 'stale'
     drain_matching(store, reconcile=True)
     assert pair(store)['decision']['status'] == 'rejected'

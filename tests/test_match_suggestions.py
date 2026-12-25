@@ -30,7 +30,8 @@ def strava(store, *, fresh=False, source=None):
     return source, build_evidence(store, source, strava_snapshot_id=exact).id
 
 
-def coro(store, tag, *, different=False, subtype="road", malformed=False):
+def coro(store, tag, *, different=False, subtype="road", malformed=False,
+         timer=120, elapsed=120, end_pause=0, sport="cycling", trace=True):
     label = f"synthetic-coro-{tag}"
     source = store.upsert_source("coros", label, {"labelId": label, "sportType": 2}, sport="2")
     start = datetime.fromisoformat(START)
@@ -38,11 +39,12 @@ def coro(store, tag, *, different=False, subtype="road", malformed=False):
     records = [dict(timestamp=start + timedelta(seconds=i), heart_rate=160 if different else 120,
                     distance=(2 * i if i <= 60 else 120 + 8 * (i - 60)) if different else 5 * i)
                for i in range(121)]
-    session = dict(start_time=start, timestamp=end, sport="cycling", sub_sport=subtype,
-                   total_elapsed_time=120, total_timer_time=120, total_distance=600)
+    session = dict(start_time=start, timestamp=end, sport=sport, sub_sport=subtype,
+                   total_elapsed_time=elapsed, total_timer_time=timer, total_distance=600)
+    stop = end - timedelta(seconds=end_pause)
     events = [dict(timestamp=t, event="timer", event_type=kind)
-              for t, kind in ((start, "start"), (end, "stop_all"))]
-    evidence = normalize_fit([session], records, events)
+              for t, kind in ((start, "start"), (stop, "stop_all"))]
+    evidence = normalize_fit([session], records if trace else [], events)
     with store.connection() as db:
         digest = f"{source:064x}"
         db.execute("""INSERT INTO original_files
@@ -120,7 +122,7 @@ def test_outdoor_virtual_and_unknown_subtypes_have_explicit_eligibility(store):
     assert found[virtual]["contradictions"] == ["different_sport_subtypes"]
     assert found[unknown]["eligibility"] == "eligible" and "unknown_subtype" in (
         found[unknown]["limitations"])
-    assert found[unknown]["confidence"] != "high"
+    assert found[unknown]["confidence"] == "high"
 
 
 def test_canonical_conflicts_and_resolved_without_mutation(store):

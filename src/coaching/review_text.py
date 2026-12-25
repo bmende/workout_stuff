@@ -52,9 +52,12 @@ _REASONS = {
     "unknown_sport": "Sport could not be determined",
     "unknown_subtype": "Sport subtype could not be determined",
     "different_sports": "Sports disagree",
+    "conflicting_strava_sport": "Strava summary and detail disagree on sport or subtype",
     "different_sport_subtypes": "Sport subtypes disagree",
     "different_canonical_groups": "Sources belong to separate canonical activities",
     "close_utc_start": "Start times are close",
+    "close_utc_bounds": "Trustworthy start and end times are both close",
+    "recorded_state_unusable": "Retained state intervals could not be used",
     "timer_and_moving_time_differ_in_meaning": "Timer and moving durations have different meanings",
     "large_timer_vs_moving_residual": "Large gap between unlike timer and moving durations",
     "summary_only_provisional": "Detailed series coverage is too limited to decide from it",
@@ -112,6 +115,9 @@ for _side in ("source", "candidate"):
         ("no_normalized_evidence", "has no normalized evidence"),
         ("normalized_evidence_unusable", "has unusable normalized evidence"),
         ("no_projected_metadata", "has no usable summary measurements"),
+        ("fit_timer_duration_conflict", "FIT timer total disagrees with recorded timer state"),
+        ("strava_moving_time_conflict", "Strava moving total disagrees with recorded moving state"),
+        ("recorded_state_unusable", "has unusable retained state intervals"),
     ):
         _REASONS[f"{_side}_{_code}"] = f"{_side.title()} {_label}"
 
@@ -320,28 +326,58 @@ def _match_lines(match, *, timezone=None):
             [(label, _delta(match, key)) for key, (label, _) in _DELTAS.items()],
         ),
     ]
-    coverage = []
+    coverage, exclusions = [], []
     for key, (label, unit) in _SERIES.items():
         info = match.get("coverage", {}).get(key)
         if info is None:
-            coverage.append((label, _MISSING, _MISSING, _MISSING, _MISSING))
+            coverage.append((label, *([_MISSING] * 6)))
             continue
         fraction = info["coverage_fraction"]
+        basis = _label(info.get("basis"), {
+            "verified_active_state": "Verified active state",
+            "unverified_recorded_state": "Unverified recorded state (identity only)",
+        })
+        status = _label(info.get("status"), {
+            "compared": "Compared",
+            "insufficient": "Compared; insufficient coverage",
+            "missing_trace": "Not compared: missing trace",
+            "missing_clock": "Not compared: missing clock",
+            "no_comparable_windows": "Not compared: no comparable windows",
+        }) if "status" in info else ("Sufficient" if info["sufficient"] else "Insufficient")
+        labels = {
+            "missing_sample_edges": "missing sample edges",
+            "clock_gap_edges": "clock gap edges",
+            "state_transition_edges": "state transition edges",
+            "non_active_state_edges": "paused or unknown edges",
+            "utc_boundary_windows": "windows without UTC boundary samples",
+            "unshared_utc_windows": "unshared UTC windows",
+            "utc_endpoint_mismatch_windows": "windows with mismatched UTC endpoints",
+        }
+        counts = [f"{count} {labels[reason]}"
+                  for reason, count in info.get("exclusions", {}).items()
+                  if count and reason in labels]
+        if counts:
+            exclusions.append(f"  - {label}: {', '.join(counts)}")
         coverage.append(
             (
                 label,
+                basis,
+                status,
                 _number(info["compared_seconds"], "s"),
                 _number(fraction * 100 if fraction is not None else None, "%"),
                 _number(info["median_abs_residual"], unit),
-                "Sufficient" if info["sufficient"] else "Insufficient",
+                _number(info["p75_abs_residual"], unit),
             )
         )
     lines += [
         "",
         *_table(
-            ("Detailed evidence", "Compared", "Coverage", "Median abs. gap", "Overlap"), coverage
+            ("Trace", "Comparison basis", "Status", "Compared", "Coverage", "Median", "P75"),
+            coverage,
         ),
     ]
+    if exclusions:
+        lines += ["Trace exclusions:", *exclusions]
     for group, label in (
         ("support", "Agreement"),
         ("limitations", "Gaps / caveats"),

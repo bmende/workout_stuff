@@ -6,6 +6,7 @@ from . import match_service as matching
 from .live_fit import _namespace
 from .match_activity import activity_context
 from .match_decisions import decision_status
+from .match_rules import TRACE_BASES, TRACE_EXCLUSIONS, TRACE_STATUSES
 from .match_service import _SPORTS, _SUBTYPES, MAX_LIST, MatchError, _id, _object
 from .match_work_schema import generation
 
@@ -13,14 +14,18 @@ _RESIDUALS = ("utc_start_s", "utc_end_s", "elapsed_s", "timer_or_moving_s", "tot
 _SERIES = ("distance_progression", "heart_rate")
 _CODES = {
     "unknown_sport", "unknown_subtype", "different_sports", "different_sport_subtypes",
+    "conflicting_strava_sport",
     "different_canonical_groups", "close_utc_start", "timer_and_moving_time_differ_in_meaning",
-    "large_timer_vs_moving_residual", "summary_only_provisional",
+    "large_timer_vs_moving_residual", "summary_only_provisional", "close_utc_bounds",
     *(f"{prefix}_{key}" for prefix in ("large", "moderate", "missing") for key in _RESIDUALS),
     *(f"{prefix}_{key}" for prefix in ("close", "conflicting") for key in _SERIES),
     *(f"insufficient_{key}_coverage" for key in _SERIES),
     *(f"{side}_{code}" for side in ("source", "candidate") for code in (
-        "no_normalized_evidence", "normalized_evidence_unusable", "no_projected_metadata")),
+        "no_normalized_evidence", "normalized_evidence_unusable", "no_projected_metadata",
+        "fit_timer_duration_conflict", "strava_moving_time_conflict", "recorded_state_unusable")),
 }
+_METADATA_RESIDUAL_CODES = {f'{prefix}_{key}_residual'
+                            for prefix in ('large', 'moderate') for key in _RESIDUALS}
 _COLUMNS = """id, source_id, candidate_id, source_normalized_id, candidate_normalized_id,
               source_summary_id, candidate_summary_id, rules_version,
               source_fingerprint, candidate_fingerprint,
@@ -78,9 +83,21 @@ def _view(row, details=False):
                     "sufficient": metric.get("sufficient") is True,
                     "residual_unit": "bpm" if label == "heart_rate" else "m/s",
                 }
+                if version != "local-match-v1":
+                    basis, status = metric.get("basis"), metric.get("status")
+                    exclusions = metric.get("exclusions")
+                    view["coverage"][label].update(
+                        basis=basis if basis in TRACE_BASES else None,
+                        performed=metric.get("performed") is True,
+                        status=status if status in TRACE_STATUSES else None,
+                        exclusions={key: _safe_number(exclusions.get(key))
+                                    for key in TRACE_EXCLUSIONS}
+                        if isinstance(exclusions, dict) else {},
+                    )
+    codes = _CODES if version == "local-match-v1" else _CODES | _METADATA_RESIDUAL_CODES
     for key in ("limitations", "contradictions", "support"):
         values = result.get(key)
-        view[key] = [v for v in values if isinstance(v, str) and v in _CODES] if (
+        view[key] = [v for v in values if isinstance(v, str) and v in codes] if (
             isinstance(values, list)) else []
     return view
 
@@ -99,10 +116,10 @@ def text_context(db, row, activities=None):
 
 def _text_reasons(row):
     # Legacy JSON filtering omits the suffix used by these stored reasons.
-    # Recover only the known codes for text; never change the default JSON schema.
+    if row['rules_version'] != 'local-match-v1':
+        return {}
     result = _object(row['payload'])
-    known = {f'{prefix}_{key}_residual'
-             for prefix in ('large', 'moderate') for key in _RESIDUALS}
+    known = _METADATA_RESIDUAL_CODES
     return {f'text_{group}': [code for code in result[group]
                              if isinstance(code, str) and code in known]
             for group in ('limitations', 'contradictions') if isinstance(result.get(group), list)}
@@ -188,11 +205,21 @@ def current_listing(store, *, limit=20, before=None, source=None, text_details=F
                                            row[f'{side}_fingerprint'])
                 if state not in ('complete', 'untracked'):
                     current = False
-                evidence.append(dict(source_id=local_id, processing=state,
-                                     status=reason or ('detailed' if item.normalized else
-                                                       'no_current_input'),
+                usable_detail = item.data.get('trusted_bounds') is True
+                if not usable_detail and 'normalized_evidence_unusable' in item.limitations:
+                    status = 'normalized_evidence_unusable'
+                elif reason and reason != 'detailed':
+                    status = reason
+                else:
+                    status = 'detailed' if usable_detail else 'no_current_input'
+                evidence.append(dict(source_id=local_id, processing=state, status=status,
                                      processing_reason=processing_reason))
-            current &= _object(row['payload']).get('canonical_ids') == links
+            payload = _object(row['payload'])
+            current &= payload.get('canonical_ids') == links
+            current &= payload.get('identity_input_digests') == [
+                cache[row[f'{side}_id']][1].identity_input_digest
+                for side in ('source', 'candidate')
+            ]
             view = _view(row, details=text_details)
             if text_details:
                 view.update(text_context(db, row, activities))
