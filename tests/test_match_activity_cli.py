@@ -46,8 +46,10 @@ def test_match_tables_show_assessment_times_across_dst(store, capsys, monkeypatc
         assert 'Unavailable' in text
         assert '/private/data' not in text and '738261' not in text
     assert '120 s' in details and '600 m' in details and 'Cycling' in details
-    assert 'End: Unavailable' in listed
-    assert all(len(line) <= 88 for line in listed.splitlines())
+    lines = listed.splitlines()
+    header = next(line for line in lines if line.startswith('Match ID'))
+    candidate = lines[lines.index(header) + 3]
+    assert candidate[header.index('End'):header.index('Start diff.')].strip() == 'Unavailable'
 
     monkeypatch.setenv('COACHING_TIMEZONE', 'UTC')
     for text in tables():

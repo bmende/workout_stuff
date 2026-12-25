@@ -39,7 +39,7 @@ def test_manual_arrival_orders_produce_detailed_current_suggestion(local, first,
         assert activity['end_derived'] == (provider == 'strava')
     assert main(['--data-dir', str(store.path.parent), 'matches', 'list']) == 0
     out = capsys.readouterr().out
-    assert f'Title: {TITLE[:28]}…' in out
+    assert f'{TITLE[:28]}…' in out
     assert all(secret not in out for secret in (LABEL, str(REMOTE_ID), 'snapshot', 'sha256'))
 
 

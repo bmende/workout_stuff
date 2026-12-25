@@ -32,6 +32,33 @@ def test_numeric_display_preserves_exact_preview_values():
     assert _number(0.00001, signed=True) == '+1e-05'
 
 
+def test_match_list_table_activity_values():
+    from zoneinfo import ZoneInfo
+
+    from coaching.review_text import match_list_text
+
+    match = {
+        'id': 7, 'source_id': 1, 'candidate_id': 2, 'providers': ['strava', 'coros'],
+        'confidence': 'high', 'provisional': False, 'decision': {'status': 'undecided'},
+        'activities': [
+            {'title': 'Synthetic morning run', 'start_utc': '2025-01-01T12:00:00+00:00',
+             'end_utc': '2025-01-01T13:00:00+00:00', 'end_derived': True},
+            {'title': None, 'start_utc': None, 'end_utc': None},
+        ],
+    }
+    text = match_list_text({'assessments': [match]}, timezone=ZoneInfo('America/New_York'))
+    lines = text.splitlines()
+    header = next(line for line in lines if line.startswith('Match ID'))
+    start = lines.index(header) + 2
+    source, candidate = lines[start:start + 2]
+    assert 'Synthetic morning run' in source
+    assert '2025-01-01 07:00:00-05:00' in source
+    assert '2025-01-01 08:00:00-05:00 (derived)' in source
+    assert candidate.count('Unavailable') == 3
+    assert 'America/New_York' in text
+    assert lines[start + 2] == ''
+
+
 def test_match_text_tables_are_offline_deterministic_and_read_only(store, capsys, monkeypatch):
     source, _ = strava(store, fresh=True)
     agreement = coro(store, 'match')
@@ -64,9 +91,28 @@ def test_match_text_tables_are_offline_deterministic_and_read_only(store, capsys
     assert json.loads(original) == listing(store, source=source, limit=2)
     listed = run(*args, '--text')
     assert 'Match assessment history' in listed and 'Next page' in listed
-    for label in ('Start diff.', 'Elapsed diff.', 'Distance diff.', 'Strava', 'COROS',
-                  'Confidence'):
+    for label in ('Match ID', 'Confidence', 'Decision', 'Role', 'Local source',
+                  'Activity name', 'Start', 'End', 'Start diff.', 'Elapsed diff.',
+                  'Distance diff.', 'Conflicts'):
         assert label in listed
+    lines = listed.splitlines()
+    header = next(line for line in lines if line.startswith('Match ID'))
+    positions = [header.index(label) for label in (
+        'Match ID', 'Confidence', 'Decision', 'Role', 'Local source', 'Activity name',
+        'Start', 'End', 'Start diff.', 'Elapsed diff.', 'Distance diff.', 'Conflicts',
+    )]
+    table_start = lines.index(header) + 2
+    rows = lines[table_start:table_start + 4]
+    assert len(rows) == 4
+    for first, second in zip(rows[::2], rows[1::2], strict=True):
+        assert first[positions[0]:positions[1]].strip().startswith('#')
+        assert first[positions[1]:positions[2]].strip()
+        assert first[positions[2]:positions[3]].strip()
+        assert first[positions[3]:positions[4]].strip() == 'Source'
+        assert second[positions[3]:positions[4]].strip() == 'Candidate'
+        assert {first[positions[4]:positions[5]].split()[0],
+                second[positions[4]:positions[5]].split()[0]} == {'Strava', 'COROS'}
+        assert all(row[positions[5]:positions[6]].strip() for row in (first, second))
     assert listed == run(*args, '--text')
     assert listed == run(*args)
     assert original == run(*args, '--json')

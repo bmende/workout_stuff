@@ -248,27 +248,31 @@ def match_list_text(result, *, history=False, timezone=None):
         return "\n".join([*lines, "No match assessments found."])
     timezone = timezone or ZoneInfo(DEFAULT_TIMEZONE)
     lines.append(f"Activity times: {timezone.key} (UTC offsets shown)")
+    rows = []
     for match in result["assessments"]:
-        conflicts = len(_match_reasons(match, "contradictions"))
         status = _label(match["decision"]["status"], _DECISIONS)
         confidence = _label(match["confidence"], _CONFIDENCE)
         if match["provisional"]:
             confidence += " (prov.)"
-        lines += [
-            "",
-            f"{_local(match['id'])}  Confidence: {confidence}  |  Decision: {status}",
-            f"  Start diff.: {_delta(match, 'utc_start_s')}"
-            f"  |  Elapsed diff.: {_delta(match, 'elapsed_s')}"
-            f"  |  Distance diff.: {_delta(match, 'total_distance_m')}",
-        ]
-        if conflicts:
-            lines.append(f"  Conflicts: {conflicts}")
-        for role, source, activity in zip(
+        for index, (role, source, activity) in enumerate(zip(
             ("Source", "Candidate"), _pair(match), match["activities"], strict=True
-        ):
+        )):
             start, end = _activity_times(activity, timezone)
-            title = f" | Title: {activity['title']}" if activity.get('title') else ""
-            lines += [f"  {role}: {source}{title}", f"    Start: {start}  |  End: {end}"]
+            rows.append((
+                _local(match['id']) if index == 0 else '',
+                confidence if index == 0 else '',
+                status if index == 0 else '',
+                role, source, activity.get('title') or _MISSING, start, end,
+                _delta(match, 'utc_start_s') if index == 0 else '',
+                _delta(match, 'elapsed_s') if index == 0 else '',
+                _delta(match, 'total_distance_m') if index == 0 else '',
+                str(len(_match_reasons(match, 'contradictions'))) if index == 0 else '',
+            ))
+    lines += _table(
+        ('Match ID', 'Confidence', 'Decision', 'Role', 'Local source', 'Activity name',
+         'Start', 'End', 'Start diff.', 'Elapsed diff.', 'Distance diff.', 'Conflicts'),
+        rows,
+    )
     lines += [
         "",
         "Differences are candidate minus source; unavailable means no comparable value.",
