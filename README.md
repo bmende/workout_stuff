@@ -267,9 +267,18 @@ Choose **Confirm** (`c`) or **Reject** (`r`) to explicitly record that decision 
 one pair. **Details** (`d`) expands the same preview. **Skip** (`s`) makes no change;
 the pair can return next time. **Quit** (`q`), Enter, end-of-input, or Ctrl+C ends the
 session without deciding the pair on screen. Earlier decisions stay saved. If the
-pair, proposal, or matching candidate pool changes while you decide, the queue skips
-stale previews instead of applying them. Confirming a match also changes the pool.
-Run `coaching matches drain`, then reopen the queue to review refreshed pairs.
+pair, proposal, or matching candidate pool changes while you decide, an attempt to
+apply a stale preview stops the queue without applying that choice. Reopen the queue
+for a fresh review.
+
+At startup and between pairs, the queue finishes pending local matching work before
+choosing the oldest remaining pair. Confirming a pair can change other proposals, so
+those proposals are rebuilt from current local inputs before review continues. Pairs
+already decided or skipped in the session are not shown again, even if rebuilt. This
+work does not contact providers or make decisions for you. The automatic refresh is
+limited to 80 work steps and a six-second cumulative window for starting steps (a
+step in progress can finish; time at the prompt does not count). If work remains,
+run `coaching matches drain` until it reports `more: false`, then reopen the queue.
 
 The queue requires terminal input and output and does not accept `--json`. Use an
 assessment ID with `--apply`, `--primary`, or `--preview`. The queue scans at most

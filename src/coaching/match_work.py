@@ -138,8 +138,9 @@ def _next_job(db):
     return (refresh or active) if refresh_turn else (active or refresh)
 
 
-def _run(namespace, limit, reconcile):
-    deadline = time.monotonic() + ADMISSION_SECONDS
+def _run(namespace, limit, reconcile, *, deadline=None):
+    batch_deadline = time.monotonic() + ADMISSION_SECONDS
+    deadline = batch_deadline if deadline is None else min(batch_deadline, deadline)
     report = dict(processed=0, assessments=0, evidence={}, exhausted=0, errors=0, admitted=0,
                   refresh_admitted=0)
     with namespace.connection() as db:
@@ -156,6 +157,9 @@ def _run(namespace, limit, reconcile):
             db.execute('BEGIN IMMEDIATE')
             job = _next_job(db)
             if job is None:
+                break
+            if time.monotonic() >= deadline:
+                report['stop'] = 'time_budget'
                 break
             source = job['source_id']
             report['admitted'] += 1
@@ -208,8 +212,14 @@ def work_status(store, *, limit=DEFAULT_SOURCES, after=0):
                 'next_after': rows[limit - 1]['source_id'] if len(rows) > limit else None}
 
 
-def drain_matching(store, *, limit=DEFAULT_SOURCES, reconcile=False, migrate=False):
-    """Run locally, joining only the actual shared writer lock if already held."""
+def matching_pending(db):
+    """Check refresh readiness in the caller's read snapshot."""
+    rules, = db.execute('SELECT rules_version FROM match_pool').fetchone()
+    return rules != matching.RULES_VERSION or _next_job(db) is not None
+
+
+def drain_matching(store, *, limit=DEFAULT_SOURCES, reconcile=False, migrate=False, deadline=None):
+    """Run locally, optionally capping admissions at a caller's monotonic deadline."""
     if type(limit) is not int or not 1 <= limit <= MAX_SOURCES:
         raise matching.MatchError('Invalid matching work limit')
     try:
@@ -217,7 +227,7 @@ def drain_matching(store, *, limit=DEFAULT_SOURCES, reconcile=False, migrate=Fal
             with namespace.connection() as db:
                 if not enabled(db):
                     return {'stop': 'migration_required'}
-            return _run(namespace, limit, reconcile)
+            return _run(namespace, limit, reconcile, deadline=deadline)
     except ProcessLocked:
         return {'stop': 'locked'}
     except (LiveFitError, OSError, SQLiteError, _Unresolved):
