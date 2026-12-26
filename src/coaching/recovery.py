@@ -234,6 +234,7 @@ def restore(archive, destination):
                     db.execute('SELECT enabled FROM auto_link_settings').fetchone()[0] != 0
                 ):
                     raise RecoveryError('Could not disable unattended modes in the clone')
+            _sync_directory(root)
     return {'status': 'restored_offline', 'scheduled_sync': False, 'automatic_linking': False}
 
 
