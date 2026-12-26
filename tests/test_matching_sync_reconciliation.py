@@ -1,5 +1,6 @@
 """Matching integration with arrivals, refreshes, and reconciliation."""
 
+import json
 from datetime import datetime, timedelta
 from functools import partial
 
@@ -41,6 +42,81 @@ def test_manual_arrival_orders_produce_detailed_current_suggestion(local, first,
     out = capsys.readouterr().out
     assert f'{TITLE[:28]}…' in out
     assert all(secret not in out for secret in (LABEL, str(REMOTE_ID), 'snapshot', 'sha256'))
+
+
+def test_current_list_hides_live_links_and_unlink_restores_pair(local, capsys):
+    store, client, invoke, _, calls = local
+    strava(store, client)
+    coros(store, invoke)
+    original = pair(store)
+    ident = original['id']
+    token = review(store, 'confirm', ident)['preview_token']
+    review(store, 'confirm', ident, apply=token)
+    provider_calls = list(calls)
+    assert current_listing(store)['assessments'] == []
+    resolved = current_listing(store, include_resolved=True)['assessments'][0]
+    assert resolved['eligibility'] == 'eligible'  # The saved assessment predates linking.
+    assert resolved['decision']['status'] == 'already_resolved'
+    assert show(store, ident)['decision']['status'] == 'already_resolved'
+
+    base = ['--data-dir', str(store.path.parent), 'matches', 'list']
+    assert main([*base, '--json']) == 0
+    assert json.loads(capsys.readouterr().out)['assessments'] == []
+    assert main([*base, '--include-resolved', '--json']) == 0
+    assert json.loads(capsys.readouterr().out)['assessments'][0]['id'] == ident
+    assert main([*base, '--history', '--json']) == 0
+    history = json.loads(capsys.readouterr().out)
+    assert any(item['id'] == ident for item in history['assessments'])
+    assert main([*base, '--history', '--include-resolved', '--json']) == 0
+    assert json.loads(capsys.readouterr().out) == history
+    assert main(base) == 0
+    assert not capsys.readouterr().out.lstrip().startswith('{')
+    assert calls == provider_calls
+
+    with store.connection() as db:
+        primary = db.execute('SELECT primary_source_id FROM canonical_lifecycle').fetchone()[0]
+    source = next(s for s in (original['source_id'], original['candidate_id']) if s != primary)
+    preview = review(store, 'unlink', source)
+    review(store, 'unlink', source, apply=preview['preview_token'])
+    assert current_listing(store)['assessments'][0]['id'] == ident
+
+
+def test_current_list_paginates_after_filtering_linked_pairs(local):
+    store, client, invoke, _, _ = local
+    strava(store, client)
+    coros(store, invoke)
+    original = pair(store)
+    source = original['source_id']
+    with store.connection() as db:
+        provider = db.execute('SELECT provider FROM source_records WHERE id=?',
+                              (source,)).fetchone()[0]
+    other = 'coros' if provider == 'strava' else 'strava'
+    for index in range(4):
+        peer = store.upsert_source(other, f'synthetic-page-{index}', {})
+        with store.connection() as db:
+            a = match_service._input(db, source, provider)
+            b = match_service._input(db, peer, other)
+            result = match_service.compare(a.data, b.data, [None, None])
+            result.update(ambiguity='none_detected', candidate_cap_reached=False,
+                          unassessed_competitors=False)
+            ident = match_service._save(db, source, peer, a, b, result)
+            db.execute('INSERT INTO match_current_pairs VALUES (?, ?, ?, ?, ?)',
+                       (*sorted((source, peer)), ident, 0, 1))
+    all_items = current_listing(store, include_resolved=True)['assessments']
+    with store.connection() as db:
+        activity = db.execute("INSERT INTO activities(sport_class, created_at) "
+                              "VALUES ('unknown', 'test') RETURNING id").fetchone()[0]
+        members = {member for item in all_items[:2]
+                   for member in (item['source_id'], item['candidate_id'])}
+        for member in members:
+            db.execute('INSERT INTO source_links VALUES (?, ?, ?)', (member, activity, 'test'))
+    expected = [item['id'] for item in all_items[2:]]
+    first = current_listing(store, limit=2)
+    assert [item['id'] for item in first['assessments']] == expected[:2]
+    assert first['next_before'] == expected[1]
+    second = current_listing(store, limit=2, before=first['next_before'])
+    assert [item['id'] for item in second['assessments']] == expected[2:]
+    assert second['next_before'] is None
 
 
 def test_linked_pair_reassessment_refreshes_rules_without_changing_links(local, monkeypatch):

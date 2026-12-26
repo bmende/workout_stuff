@@ -238,8 +238,11 @@ missing ends. Optional titles come from the current retained, identity-checked S
 summary, so a title may change even in history. Titles are bounded, omitted when
 unsafe, and do not affect matching or confirmation tokens. COROS titles are not shown.
 Differences are candidate minus source; an unavailable comparison is not a
-contradiction. `list --history` shows immutable assessments instead of current pair
-assessments. Neither view refreshes evidence or creates links.
+contradiction. The current `list` hides pairs whose sources are already linked to the
+same canonical activity; use `list --include-resolved` to include them. This uses
+current links, even if the saved assessment is stale. `list --history` shows all
+immutable assessments instead of current pair assessments, regardless of
+`--include-resolved`. Neither view refreshes evidence or creates links.
 Summary-only results are provisional. To normalize a retained input offline, see
 `coaching evidence buildlocal --help`.
 

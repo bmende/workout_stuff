@@ -62,6 +62,8 @@ def add_arguments(sub):
     actions = matches.add_subparsers(dest="match_action", required=True, parser_class=_LocalParser)
     listing_parser = actions.add_parser('list', help='list current pair assessments')
     listing_parser.add_argument('--history', action='store_true', help='list immutable history')
+    listing_parser.add_argument('--include-resolved', action='store_true',
+                                help='include linked pairs; history unchanged')
     for name in ('drain', 'reconcile'):
         local = actions.add_parser(name, help='process retained evidence without provider access')
         local.add_argument('--limit', type=_local_id, default=DEFAULT_SOURCES)
@@ -155,8 +157,9 @@ def run(args):
             output = work_status(store, limit=args.limit, after=args.after)
         elif args.match_action == 'list':
             reader = listing if args.history else current_listing
+            options = {} if args.history else {'include_resolved': args.include_resolved}
             output = reader(store, limit=args.limit, before=args.before, source=args.source,
-                            text_details=text)
+                            text_details=text, **options)
         elif args.match_action == "show":
             output = show(store, args.id, text_details=text)
         else:

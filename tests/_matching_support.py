@@ -108,7 +108,7 @@ def coros(store, invoke):
 
 
 def pair(store):
-    return current_listing(store)['assessments'][0]
+    return current_listing(store, include_resolved=True)['assessments'][0]
 
 
 def links(store):

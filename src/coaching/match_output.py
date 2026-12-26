@@ -163,7 +163,8 @@ def listing(store, *, limit=20, before=None, source=None, text_details=False):
                     next_before=rows[limit - 1]["id"] if len(rows) > limit else None)
 
 
-def current_listing(store, *, limit=20, before=None, source=None, text_details=False):
+def current_listing(store, *, limit=20, before=None, source=None, text_details=False,
+                    include_resolved=False):
     if (type(limit) is not int or not 1 <= limit <= MAX_LIST
             or any(n is not None and not _id(n) for n in (before, source))):
         raise MatchError('Invalid assessment list bounds')
@@ -178,6 +179,13 @@ def current_listing(store, *, limit=20, before=None, source=None, text_details=F
         if source is not None:
             predicates.append('(p.pair_low=? OR p.pair_high=?)')
             args.extend((source, source))
+        if not include_resolved:
+            predicates.append('''NOT EXISTS (
+                SELECT 1 FROM source_links left_link
+                JOIN source_links right_link ON right_link.activity_id=left_link.activity_id
+                WHERE left_link.source_record_id=p.pair_low
+                  AND right_link.source_record_id=p.pair_high
+            )''')
         clause = 'WHERE ' + ' AND '.join(predicates) if predicates else ''
         revision = generation(db)
         pending = db.execute("SELECT 1 FROM match_work WHERE evidence_state='pending' "
