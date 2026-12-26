@@ -414,6 +414,47 @@ def match_text(match, *, timezone=None):
     return "\n".join(lines)
 
 
+def queue_match_text(match, *, timezone, confirm, details=False):
+    if details:
+        lines = _match_lines(match, timezone=timezone)
+    else:
+        lines = [f"Assessment {_local(match['id'])}"]
+        rows = []
+        for source, activity in zip(_pair(match), match['activities'], strict=True):
+            start, _ = _activity_times(activity, timezone)
+            rows.append((source, start, _label(activity.get('sport'), _SPORTS),
+                         _number(activity.get('distance_m'), 'm'),
+                         activity.get('title') or _MISSING))
+        lines += _table(('Local source', 'Start', 'Sport', 'Distance', 'Activity name'), rows)
+        confidence = _label(match['confidence'], _CONFIDENCE)
+        provisional = ' (provisional)' if match['provisional'] else ''
+        lines += [f"Confidence: {confidence}{provisional} | "
+                  f"Ambiguity: {_label(match['ambiguity'], _AMBIGUITY)}"]
+        if match.get('candidate_cap_reached') or match.get('unassessed_competitors'):
+            lines.append('Some competing candidates may not have been assessed.')
+        for group, label in (('support', 'Agreement'), ('contradictions', 'Hard conflicts')):
+            reasons = _match_reasons(match, group)
+            lines.append(f"{label}: {'; '.join(reasons) if reasons else 'None reported'}")
+    if confirm is None:
+        lines.append('Confirm unavailable: hard conflicts cannot be linked.')
+    else:
+        after = confirm['canonical_after']
+        if after['activity_id'] is None:
+            providers = dict(zip((match['source_id'], match['candidate_id']), match['providers'],
+                                 strict=True))
+            primary = after['primary_source_id']
+            lines.append(f'Confirm: create a canonical activity with '
+                         f'{_source(primary, providers.get(primary))} as primary.')
+            if details:
+                lines += _canonical_lines(after, providers)
+        else:
+            lines.append(f"Confirm: attach to canonical activity {_local(after['activity_id'])}; "
+                         'keep its primary and saved values.')
+    if confirm and confirm.get('reopened_evidence_changed'):
+        lines.append('Previous rejection was for different evidence.')
+    return '\n'.join(lines)
+
+
 def _provenance(ref, providers):
     source = ref.get("source_id")
     if _id(source):

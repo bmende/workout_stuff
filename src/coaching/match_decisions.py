@@ -7,6 +7,7 @@ from hmac import compare_digest
 from . import match_service as matching
 from .acquisition_storage import json_text
 from .live_fit import _namespace
+from .match_freshness import is_current, pool_snapshot, source_work
 from .match_service import MatchError, _digest, _id, _input, _object, _source, _timestamp
 from .normalized_evidence import _number
 from .sqlite_ids import next_positive_rowid_sql
@@ -17,6 +18,10 @@ _REVIEWABLE_CLASSES = (*_CLASSES, "running", "cycling")  # Recognized legacy lab
 _FIELDS = ("sport_class", "started_at_utc", "distance_m")
 _ROLES = {"confirm", "reject", "unlink", "primary"}
 _TIMESTAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9:.,+Z-]{5,32}", re.ASCII)
+
+
+class HardMatchConflict(MatchError):
+    """This pair can be rejected, but cannot be linked."""
 
 
 def valid_token(value):
@@ -177,10 +182,23 @@ def _canonical(db, activity):
                 provenance=provenance, source_ids=members, revision=revision)
 
 
-def _pair_preview(db, action, subject, option):
+def _pair_preview(db, action, subject, option, *, queue=False):
     row = _assessment(db, subject)
     pair = _pair(row)
     links, inputs, fresh, evidence_key = _current(db, row)
+    if queue:
+        pool = pool_snapshot(db)
+        publication = db.execute(
+            'SELECT assessment_id, active, generation FROM match_current_pairs '
+            'WHERE pair_low=? AND pair_high=?',
+            tuple(sorted(pair)),
+        ).fetchone()
+        work = [source_work(db, source) for source in pair]
+        if (publication is None or (publication['assessment_id'], publication['active']) != (
+                subject, 1) or all(link is not None for link in links)
+                or not is_current(row, publication['generation'], pool, links, inputs,
+                                  work, row['result_json'])):
+            raise MatchError('Assessment is no longer available in the review queue')
     result = _object(row["result_json"])
     if (not fresh or row["rules_version"] != matching.RULES_VERSION
             or result.get("canonical_ids") != list(links)):
@@ -194,7 +212,7 @@ def _pair_preview(db, action, subject, option):
         result.get("eligibility") != "eligible" or current["eligibility"] != "eligible"
         or result.get("contradictions") != [] or current["contradictions"]
     ):
-        raise MatchError("Hard conflicts cannot be confirmed")
+        raise HardMatchConflict("Hard conflicts cannot be confirmed")
     prior = _rejection(db, pair, evidence_key)
     blocked = prior is not None and prior["evidence_key"] == evidence_key
     if blocked:
@@ -222,6 +240,8 @@ def _pair_preview(db, action, subject, option):
     review = _view({**dict(row), "payload": row["result_json"]}, details=True)
     guard = [row["assessment_key"], evidence_key, prior["id"] if prior else None, [
         _last_unlink(db, source) for source in pair]]
+    if queue:
+        guard.append(pool[0])
     return dict(assessment=review, canonicals_before=canonicals, canonical_after=after,
                 prior_rejection_id=prior["id"] if prior else None,
                 reopened_evidence_changed=prior is not None), guard, pair, evidence_key
@@ -343,7 +363,7 @@ def _receipt(db, action, subject, option, token):
     return row["activity_id"], row["id"]
 
 
-def review(store, action, subject, *, option=None, apply=None, text_details=False):
+def review(store, action, subject, *, option=None, apply=None, text_details=False, queue=False):
     """Read-only unless given the token from a matching preview in this store."""
     if (action not in _ROLES or not _id(subject) or (option is not None and not _id(option))
             or (action == "reject" and option is not None)
@@ -352,24 +372,35 @@ def review(store, action, subject, *, option=None, apply=None, text_details=Fals
         raise MatchError("Invalid local decision arguments")
     with _namespace(store, store.path.parent, lock=apply is not None) as ns, ns.connection() as db:
         db.execute("BEGIN IMMEDIATE" if apply is not None else "BEGIN")
-        receipt = _receipt(db, action, subject, option, apply) if apply is not None else None
+        return _review(db, action, subject, option=option, apply=apply,
+                       text_details=text_details, queue=queue)
+
+
+def _review(db, action, subject, *, option=None, apply=None, text_details=False, queue=False):
+    # Explicit-ID receipts retain their existing replay behavior. The queue must
+    # instead revalidate every live choice, even when another reviewer just applied it.
+    if apply is not None and not queue:
+        receipt = _receipt(db, action, subject, option, apply)
         if receipt is not None:
             activity, decision = receipt
             return dict(action=action, activity_id=activity, decision_id=decision, replayed=True)
-        builder = _pair_preview if action in ("confirm", "reject") else _lifecycle_preview
-        proposal, guard, pair, key = builder(db, action, subject, option)
-        reviewed = dict(action=action, subject_id=subject, option_source_id=option, **proposal)
-        nonce = db.execute("SELECT nonce FROM match_review_identity WHERE id=1").fetchone()[0]
-        token = _digest(["local-review-v1", nonce, matching.RULES_VERSION, reviewed, guard])
-        if apply is None:
-            if text_details and action == 'confirm':
-                from .match_output import text_context
+    if action in ('confirm', 'reject'):
+        proposal, guard, pair, key = _pair_preview(db, action, subject, option, queue=queue)
+    else:
+        proposal, guard, pair, key = _lifecycle_preview(db, action, subject, option)
+    reviewed = dict(action=action, subject_id=subject, option_source_id=option, **proposal)
+    nonce = db.execute('SELECT nonce FROM match_review_identity WHERE id=1').fetchone()[0]
+    token = _digest(['local-queue-v1' if queue else 'local-review-v1', nonce,
+                     matching.RULES_VERSION, reviewed, guard])
+    if apply is None:
+        if text_details and action == 'confirm':
+            from .match_output import text_context
 
-                row = _assessment(db, subject)
-                context = text_context(db, {**dict(row), 'payload': row['result_json']})
-                reviewed = {**reviewed, 'assessment': {**reviewed['assessment'], **context}}
-            return dict(**reviewed, preview_token=token)
-        if not compare_digest(apply, token):
-            raise MatchError("Preview is stale; review current values before applying")
-        activity, decision = _apply(db, reviewed, pair, key, token)
-        return dict(action=action, activity_id=activity, decision_id=decision, replayed=False)
+            row = _assessment(db, subject)
+            context = text_context(db, {**dict(row), 'payload': row['result_json']})
+            reviewed = {**reviewed, 'assessment': {**reviewed['assessment'], **context}}
+        return dict(**reviewed, preview_token=token)
+    if not compare_digest(apply, token):
+        raise MatchError('Preview is stale; review current values before applying')
+    activity, decision = _apply(db, reviewed, pair, key, token)
+    return dict(action=action, activity_id=activity, decision_id=decision, replayed=False)

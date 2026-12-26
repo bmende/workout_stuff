@@ -247,6 +247,7 @@ Summary-only results are provisional. To normalize a retained input offline, see
 `coaching evidence buildlocal --help`.
 
 ```sh
+coaching matches confirm                                  # review pairs oldest first
 coaching matches confirm ASSESSMENT_ID                    # preview, then ask in a terminal
 coaching matches confirm ASSESSMENT_ID --preview          # preview only, even in a terminal
 coaching matches confirm ASSESSMENT_ID --json             # scriptable preview with token
@@ -256,9 +257,29 @@ coaching matches unlink SOURCE_ID --replacement SOURCE_ID # only when replacing 
 coaching matches primary ACTIVITY_ID --source SOURCE_ID   # explicitly change the primary
 ```
 
-The confirmation preview shows whether it would create or attach to a canonical
-activity and shows the resulting primary and saved values. With terminal input and
-output, `confirm` asks whether to apply the preview. Only `y` or `yes` applies it;
+Without an assessment ID, `confirm` opens an interactive table queue. It reviews
+published pairs oldest first by the earlier available activity start, puts pairs
+with no known start last, and breaks ties by the two local source IDs. It excludes
+resolved pairs, pairs linked to different canonical activities, and pairs rejected
+for the same evidence. Hard conflicts can be rejected but not confirmed.
+
+Choose **Confirm** (`c`) or **Reject** (`r`) to explicitly record that decision for
+one pair. **Details** (`d`) expands the same preview. **Skip** (`s`) makes no change;
+the pair can return next time. **Quit** (`q`), Enter, end-of-input, or Ctrl+C ends the
+session without deciding the pair on screen. Earlier decisions stay saved. If the
+pair, proposal, or matching candidate pool changes while you decide, the queue skips
+stale previews instead of applying them. Confirming a match also changes the pool.
+Run `coaching matches drain`, then reopen the queue to review refreshed pairs.
+
+The queue requires terminal input and output and does not accept `--json`. Use an
+assessment ID with `--apply`, `--primary`, or `--preview`. The queue scans at most
+512 published pair rows (including withdrawn or stale rows) and refuses to start if
+it cannot establish the chronological order within that budget. In that case, use
+`coaching matches list` and review individual assessment IDs.
+
+With an assessment ID, the confirmation preview shows whether it would create or
+attach to a canonical activity and shows the resulting primary and saved values. With
+terminal input and output, `confirm` asks whether to apply the preview. Only `y` or `yes` applies it;
 pressing Enter leaves the match unchanged. No manual token is needed, and a preview
 that becomes stale while you decide is rejected. `--text` is an alias for the
 default table output.

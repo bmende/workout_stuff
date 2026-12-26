@@ -11,6 +11,7 @@ from .evidence_service import build_evidence, reprocess_strava
 from .fit_decode import COMPAT_LIMITATION, compat_parser, strict_parser
 from .match_decisions import review, valid_token
 from .match_output import current_listing, listing, show
+from .match_queue_cli import run_queue
 from .match_service import MAX_CANDIDATES, MatchError, _id, assess
 from .match_work import DEFAULT_SOURCES, drain_matching, work_status
 from .review_text import activity_text, confirmation_text, match_list_text, match_text
@@ -83,10 +84,14 @@ def add_arguments(sub):
         ("confirm", "ASSESSMENT_ID", "--primary"), ("reject", "ASSESSMENT_ID", None),
         ("unlink", "SOURCE_ID", "--replacement"), ("primary", "ACTIVITY_ID", "--source"),
     ):
-        help_text = ('review and confirm a match' if action == 'confirm'
-                     else f'preview or explicitly apply {action}')
-        parser = actions.add_parser(action, help=help_text)
-        parser.add_argument("id", type=_local_id, metavar=target)
+        help_text = ('review matches interactively, or confirm one assessment by ID'
+                     if action == 'confirm' else f'preview or explicitly apply {action}')
+        parser = actions.add_parser(action, help=help_text, description=help_text)
+        if action == 'confirm':
+            parser.add_argument('id', type=_local_id, metavar=target, nargs='?',
+                                help='omit to review the chronological queue in a terminal')
+        else:
+            parser.add_argument('id', type=_local_id, metavar=target)
         apply_mode = parser.add_mutually_exclusive_group() if action == 'confirm' else parser
         apply_mode.add_argument("--apply", type=_token, metavar="PREVIEW_TOKEN",
                                 help="apply a previously reviewed token without prompting")
@@ -125,9 +130,18 @@ def add_arguments(sub):
 
 def run(args):
     try:
+        queue = args.command == 'matches' and args.match_action == 'confirm' and args.id is None
+        if queue:
+            if args.apply is not None or args.option is not None or args.preview:
+                raise MatchError('--apply, --primary, and --preview require an assessment ID')
+            if args.json or not (sys.stdin.isatty() and sys.stdout.isatty()):
+                raise MatchError('The review queue requires terminal input and output and does not '
+                                 'support --json; supply an assessment ID for a preview')
         settings = Settings.from_environment(load_provider_credentials=False)
         store = Store(args.data_dir.expanduser() / settings.database_path.name
                       if args.data_dir else settings.database_path)
+        if queue:
+            return run_queue(store, timezone=settings.timezone)
         table_command = (args.command == 'review-activity' or
                          (args.command == 'matches' and
                           args.match_action in ('list', 'show', 'confirm')))

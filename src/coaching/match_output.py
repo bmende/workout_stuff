@@ -6,9 +6,9 @@ from . import match_service as matching
 from .live_fit import _namespace
 from .match_activity import activity_context
 from .match_decisions import decision_status
+from .match_freshness import is_current, pool_snapshot, source_work
 from .match_rules import TRACE_BASES, TRACE_EXCLUSIONS, TRACE_STATUSES
 from .match_service import _SPORTS, _SUBTYPES, MAX_LIST, MatchError, _id, _object
-from .match_work_schema import generation
 
 _RESIDUALS = ("utc_start_s", "utc_end_s", "elapsed_s", "timer_or_moving_s", "total_distance_m")
 _SERIES = ("distance_progression", "heart_rate")
@@ -187,9 +187,7 @@ def current_listing(store, *, limit=20, before=None, source=None, text_details=F
                   AND right_link.source_record_id=p.pair_high
             )''')
         clause = 'WHERE ' + ' AND '.join(predicates) if predicates else ''
-        revision = generation(db)
-        pending = db.execute("SELECT 1 FROM match_work WHERE evidence_state='pending' "
-                             "AND state<>'exhausted' LIMIT 1").fetchone() is not None
+        pool = pool_snapshot(db)
         rows = db.execute(f'''SELECT {_COLUMNS},p.generation,p.active FROM match_current_pairs p
                             JOIN match_assessments a ON a.id=p.assessment_id {clause}
                             ORDER BY p.assessment_id DESC LIMIT ?''', (*args, limit + 1)).fetchall()
@@ -199,20 +197,14 @@ def current_listing(store, *, limit=20, before=None, source=None, text_details=F
         for row in rows[:limit]:
             decision = decision_status(db, row, cache)
             evidence = []
-            current = (not pending and row['rules_version'] == matching.RULES_VERSION
-                       and row['generation'] == revision)
-            links = []
+            links, inputs, work = [], [], []
             for side in ('source', 'candidate'):
                 local_id = row[f'{side}_id']
                 link, item = cache[local_id]
                 links.append(link)
-                work = db.execute('SELECT state,evidence_state,reason FROM match_work '
-                                  'WHERE source_id=?', (local_id,)).fetchone()
-                state, reason, processing_reason = work if work else ('untracked', None, None)
-                current &= item.refs() == (row[f'{side}_normalized_id'], row[f'{side}_summary_id'],
-                                           row[f'{side}_fingerprint'])
-                if state not in ('complete', 'untracked'):
-                    current = False
+                inputs.append(item)
+                work.append(source_work(db, local_id))
+                state, reason, processing_reason = work[-1]
                 usable_detail = item.data.get('trusted_bounds') is True
                 if not usable_detail and 'normalized_evidence_unusable' in item.limitations:
                     status = 'normalized_evidence_unusable'
@@ -222,12 +214,7 @@ def current_listing(store, *, limit=20, before=None, source=None, text_details=F
                     status = 'detailed' if usable_detail else 'no_current_input'
                 evidence.append(dict(source_id=local_id, processing=state, status=status,
                                      processing_reason=processing_reason))
-            payload = _object(row['payload'])
-            current &= payload.get('canonical_ids') == links
-            current &= payload.get('identity_input_digests') == [
-                cache[row[f'{side}_id']][1].identity_input_digest
-                for side in ('source', 'candidate')
-            ]
+            current = is_current(row, row['generation'], pool, links, inputs, work, row['payload'])
             view = _view(row, details=text_details)
             if text_details:
                 view.update(text_context(db, row, activities))
