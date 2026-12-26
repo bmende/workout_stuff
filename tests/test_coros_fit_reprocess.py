@@ -413,7 +413,11 @@ def test_cli_locks_before_schema_upgrade(retained, monkeypatch, capsys):
     legacy_ref = _repoint(commands, payload)
     # Restore schema 14, leaving the retained evidence intact.
     with commands.store.connection() as db:
-        db.execute('DELETE FROM schema_migrations WHERE version=15')
+        db.execute('DELETE FROM schema_migrations WHERE version>=15')
+        db.execute('DROP TABLE auto_link_undos')
+        db.execute('DROP TABLE auto_link_audit')
+        db.execute('DROP TABLE auto_link_settings')
+        db.execute('DROP INDEX auto_link_unlink_history')
         db.execute('DROP TRIGGER live_fit_reprocess_validate')
         db.execute('ALTER TABLE live_fit_intents DROP COLUMN reprocess_provenance_json')
         db.execute('ALTER TABLE coros_fit_jobs DROP COLUMN request_observation_id')
@@ -424,7 +428,7 @@ def test_cli_locks_before_schema_upgrade(retained, monkeypatch, capsys):
     assert rows(commands.store, 'SELECT max(version) FROM schema_migrations') == [(14,)]
     monkeypatch.setattr('coaching.coros_maintenance_cli.CorosCommands.connected', _deny)
     assert cli(commands.data_dir, 'reprocess-fit', '1') == 0
-    assert rows(commands.store, 'SELECT max(version) FROM schema_migrations') == [(15,)]
+    assert rows(commands.store, 'SELECT max(version) FROM schema_migrations') == [(16,)]
     proof = json.loads(rows(commands.store, 'SELECT reprocess_provenance_json '
                                           'FROM live_fit_intents')[0][0])
     assert proof['observation_ref'] == f'legacy:{legacy_ref}'

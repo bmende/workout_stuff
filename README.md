@@ -286,6 +286,38 @@ assessment ID with `--apply`, `--primary`, or `--preview`. The queue scans at mo
 it cannot establish the chronological order within that budget. In that case, use
 `coaching matches list` and review individual assessment IDs.
 
+### Opt-in automatic linking
+
+```bash
+coaching matches auto-link                         # show per-store status
+coaching matches auto-link --dry-run --json        # optional, read-only snapshot
+coaching matches auto-link --enable                # authorizes linking now and on qualifying syncs
+coaching matches auto-link --disable               # stops future automatic links
+coaching matches auto-undo 42                      # preview a fabricated decision ID
+coaching matches auto-undo 42 --apply PREVIEW_TOKEN
+```
+
+Automatic linking starts off. `--enable` processes retained evidence offline and authorizes
+future qualifying syncs, including an already configured scheduled caller. It does not start
+or configure a caller. Keep any existing caller paused until recovery is verified if you do
+not want unattended linking. The optional dry run is a snapshot, not consent to an exact
+future set of pairs.
+
+Policy v1 only creates a new canonical for two unlinked sources with a current, unique High
+assessment and independently corroborating heart-rate variation or distance progression.
+Unknown timing on another local source can block uniqueness. Prior rejection, manual unlink
+or automatic undo can veto a link. Holds do not change manual review. Each automatic apply
+has a normal confirmation receipt with immutable policy, corroboration and primary-source
+metadata. Undo reverses an unchanged automatic create atomically and suppresses that pair
+for future automation; it does not prevent manual confirmation. Disabling does not undo links.
+
+An invocation can apply at most 10 links and admit at most 80 reconciliation or matching
+steps in a shared six-second admission window; work already started can finish. Repeat
+`--enable` to resume offline. Use `coaching matches work` to inspect holds. A qualifying
+sync must observe a Strava short page and successful attempted component operations in the
+same invocation. A partial result or attempted COROS discovery holds automation; a short
+page is not proof of exhaustive provider coverage.
+
 With an assessment ID, the confirmation preview shows whether it would create or
 attach to a canonical activity and shows the resulting primary and saved values. With
 terminal input and output, `confirm` asks whether to apply the preview. Only `y` or `yes` applies it;

@@ -355,3 +355,49 @@ def test_scheduler_retains_coverage_and_resumes_fixed_bounds(local, monkeypatch)
     assert resumed["coverage"]["requested_bounds"] == result["coverage"]["requested_bounds"]
     assert box[0].http.calls[30][2]["page"] == 2
     assert resumed["coverage"]["state"] == "ended"
+    assert resumed['invocation']['resumed']
+    assert resumed['invocation']['bounds'] == result['invocation']['bounds']
+    assert resumed['invocation']['window_id'] == result['invocation']['window_id']
+
+
+@pytest.mark.parametrize('phase', ['before_discovery', 'after_discovery'])
+def test_auto_link_sync_and_generation_budget(local, monkeypatch, phase):
+    from coaching.auto_link import set_enabled
+    from coaching.sync_outcome import qualify
+
+    store, _, client = local
+    set_enabled(store, True)
+    monkeypatch.setattr('coaching.strava.time.time', lambda: 1000)
+    invalid = {'unexpected': 'synthetic'}
+    if phase == 'before_discovery':
+        run(client([summary(1)]), store, max_requests=1)
+        report = run(client(invalid, invalid, []), store, after=AFTER + 1)
+    else:
+        report = run(client([summary(1)], invalid, invalid), store)
+    assert report['coverage']['state'] == 'ended'
+    assert report['invocation']['pages_committed'] == 1
+    assert report['invocation'][phase] == {'blocked': 2}
+    assert not qualify([('strava', 'ok', report)])['qualified']
+    assert report['automatic_linking']['stop'] == 'acquisition_not_qualified'
+    assert rows(store, 'SELECT count(*) FROM auto_link_audit') == [(0,)]
+    # The previous failures are now not due. They are not attempts in this invocation.
+    good = run(client([]), store, after=AFTER + 2)
+    assert qualify([('strava', 'ok', good)])['qualified']
+    assert not qualify([('strava', 'ok', good), ('coros', 'ok', {})])['qualified']
+
+
+def test_retry_cut_off_by_discovery_reservation_is_not_neutral(local, monkeypatch):
+    from coaching.sync_outcome import qualify
+
+    store, _, client = local
+    monkeypatch.setattr('coaching.strava.time.time', lambda: 1000)
+    run(client([summary(1)]), store, max_requests=1)
+    # Leave the other component not due so the short page is the final attempted operation.
+    with store.connection() as db:
+        db.execute("UPDATE strava_component_jobs SET due_at=5000 WHERE component='streams'")
+    failed = httpx.Response(503)
+    result = run(client(failed, []), store, after=AFTER + 1, max_requests=2)
+    assert result['coverage']['state'] == 'ended'
+    assert result['stop_reason'] is None
+    assert result['invocation']['before_discovery'] == {'interrupted_failure': 1}
+    assert not qualify([('strava', 'ok', result)])['qualified']

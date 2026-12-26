@@ -1,10 +1,18 @@
 """Deterministic, conservative matching heuristics; no decisions or provider IO."""
 
 from bisect import bisect_left
-from math import ceil, floor
+from math import ceil, floor, fsum, isfinite
 from statistics import median
 
 RULES_VERSION = "local-match-v3"
+TRACE_POLICY_VERSION = "verified-trace-v1"
+TRACE_MIN_SECONDS = 60
+TRACE_MIN_COVERAGE = 0.8
+# (series key, maximum median residual, maximum p75 residual, minimum signal).
+_TRACE_CHANNELS = {
+    "distance_progression": ("distance_series_m", 0.25, 0.5, 100),
+    "heart_rate": ("hr_series_bpm", 3, 5, 10),
+}
 WINDOW_SECONDS = 300
 TIGHT_TIME_SECONDS = 20
 MAX_DURATION = 7 * 86400
@@ -72,7 +80,7 @@ def _bins(data, states, values, exclusions):
                 exclusions["utc_boundary_windows"] += 1
 
 
-def _series(a, b, key):
+def _series(a, b, key, *, signal=None):
     distance = key == "distance_series_m"
     inputs = (a, b)
     states = [d.get("identity_state_intervals", d["state_intervals"]) for d in inputs]
@@ -85,6 +93,7 @@ def _series(a, b, key):
         for d, runs in zip(inputs, states, strict=True)
     )
     errors = []
+    levels = ([], []) if signal is not None else None
     if any(d.get(key) is None or not d["time_s"] for d in inputs):
         status = "missing_trace"
     elif any(d["start"] is None or d["end"] is None for d in inputs):
@@ -101,23 +110,68 @@ def _series(a, b, key):
                 continue
             if distance:
                 # Compare progression, not total-to-date reading or a rebased time axis.
-                errors.append(abs((av1 - av0) / (at1 - at0) - (bv1 - bv0) / (bt1 - bt0)))
+                a_gain, b_gain = av1 - av0, bv1 - bv0
+                errors.append(abs(a_gain / (at1 - at0) - b_gain / (bt1 - bt0)))
+                if levels is not None:
+                    levels[0].append(a_gain)
+                    levels[1].append(b_gain)
             else:
                 errors.append((abs(av0 - bv0) + abs(av1 - bv1)) / 2)
+                if levels is not None:
+                    levels[0].extend((av0, av1))
+                    levels[1].extend((bv0, bv1))
         status = "insufficient" if errors else "no_comparable_windows"
     seconds = BIN_SECONDS * len(errors)
     fraction = min(1, seconds / duration) if duration else None
     sufficient = seconds >= MIN_SECONDS and fraction is not None and fraction >= MIN_COVERAGE
     if sufficient:
         status = "compared"
-    p75 = sorted(errors)[ceil(len(errors) * 0.75) - 1] if errors else None
+    median_error = median(errors) if errors else None
+    p75 = _nearest_rank(sorted(errors), 0.75) if errors else None
+    if signal is not None:
+        measure = "progress_m" if distance else "range_bpm"
+        motion = None
+        if errors and all(isfinite(value) for side in levels for value in side):
+            motion = [fsum(side) if distance else max(side) - min(side) for side in levels]
+        signal.update(basis=basis, status=status, sufficient=sufficient,
+                      compared_seconds=seconds, denominator_seconds=duration,
+                      coverage_fraction=fraction, median_abs_residual=median_error,
+                      p75_abs_residual=p75, **{measure: min(motion) if motion else None})
     return {"basis": basis, "performed": bool(errors), "status": status, "exclusions": exclusions,
             "bins": len(errors), "compared_seconds": seconds, "denominator_seconds": duration,
             "coverage_fraction": round(fraction, 4) if fraction is not None else None,
             "sufficient": sufficient,
-            "median_abs_residual": round(median(errors), 4) if errors else None,
+            "median_abs_residual": round(median_error, 4) if errors else None,
             "p75_abs_residual": round(p75, 4) if errors else None,
             "residual_unit": "m/s" if distance else "bpm"}
+
+
+def _nearest_rank(sorted_values, fraction):
+    return sorted_values[ceil(len(sorted_values) * fraction) - 1]
+
+
+def trace_corroboration(a, b):
+    """Return independent trace support, not permission to link the pair.
+
+    Call with current normalized matching inputs, not a saved assessment. The
+    result does not supersede manual match rules (including trace conflicts).
+    """
+    signals = {}
+    channels = []
+    for label, (key, max_median, max_p75, min_signal) in _TRACE_CHANNELS.items():
+        signal = signals[label] = {}
+        _series(a, b, key, signal=signal)
+        measure = signal["progress_m" if label == "distance_progression" else "range_bpm"]
+        med, p75 = signal["median_abs_residual"], signal["p75_abs_residual"]
+        if (signal["status"] == "compared" and signal["sufficient"]
+                and signal["compared_seconds"] >= TRACE_MIN_SECONDS
+                and signal["coverage_fraction"] >= TRACE_MIN_COVERAGE
+                and isfinite(med) and med <= max_median
+                and isfinite(p75) and p75 <= max_p75
+                and measure is not None and isfinite(measure) and measure >= min_signal):
+            channels.append(label)
+    return {"policy_version": TRACE_POLICY_VERSION, "corroborated": bool(channels),
+            "channels": channels, "signals": signals}
 
 
 def compare(a, b, links):

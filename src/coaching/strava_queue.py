@@ -3,6 +3,7 @@
 import math
 import re
 import time
+from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
@@ -78,21 +79,22 @@ def _window(store, after, before, per_page, lane, *, reconcile=False):
                 "SELECT * FROM strava_discovery WHERE lane=? ORDER BY id DESC LIMIT 1", (lane,)
             ).fetchone()
             if previous and previous["state"] == "partial":
-                return previous
+                return previous, True
         previous = db.execute(
             """SELECT * FROM strava_discovery WHERE lane=? AND after_epoch=? AND before_epoch=?
                    AND (per_page=? OR ?) ORDER BY id DESC LIMIT 1""",
             (lane, after, before, per_page, reconcile),
         ).fetchone()
         if not reconcile and previous and previous["state"] != "ended":
-            return previous
-        return db.execute(
+            return previous, True
+        created = db.execute(
             """INSERT INTO strava_discovery(lane, after_epoch, before_epoch, per_page,
                                             is_reconciliation, reconciles_window_id)
                VALUES (?, ?, ?, ?, ?, ?) RETURNING *""",
             (lane, after, before, per_page, reconcile,
              previous["id"] if reconcile and previous else None),
         ).fetchone()
+        return created, False
 
 
 def _save_page(store, window, payload, now):
@@ -247,8 +249,9 @@ def _acquire(client, store, job):
     if attempts >= MAX_JOB_ATTEMPTS:
         with store.connection() as db:
             _update_job(db, job, "exhausted", "interrupted", attempts, due)
-        return None
+        return 'exhausted', None
     reserved = False
+    reason = None
 
     def reserve():
         nonlocal reserved, attempts
@@ -316,13 +319,14 @@ def _acquire(client, store, job):
                         next_due = due if exc.reason == "sample_budget" else job["due_at"]
                         _update_job(db, job, "retry", exc.reason, job["attempts"], next_due)
             if exc.reason == "sample_budget":
-                return None
+                return 'sample_budget_deferred', None
             # A budget stop at the refresh boundary still isn't a provider failure.
             failure = exc.reason if (
                 exc.reason in PROVIDER_STOPS
                 or (exc.during_token_refresh and exc.reason not in GLOBAL_STOPS)
             ) else None
-            return _DrainStop(exc.reason, failure)
+            result = 'interrupted_failure' if exc.observed_failure else 'stopped'
+            return result, _DrainStop(exc.reason, failure)
         if exc.reason in {"transport_error", "provider_error"}:
             state = "retry" if attempts < MAX_JOB_ATTEMPTS else "exhausted"
         else:
@@ -331,10 +335,12 @@ def _acquire(client, store, job):
             _update_job(db, job, state, exc.reason, attempts, due)
     finally:
         client.before_get = None
-    return None
+    if state == 'completed' and client.observed_retryable_failure:
+        return 'completed_after_failure', None
+    return reason if state == 'completed' and reason else state, None
 
 
-def _drain(client, store, ceiling, selection=None):
+def _drain(client, store, ceiling, selection=None, *, results):
     client.attempt_ceiling = ceiling
     try:
         # Keep local-only transitions bounded even if malformed rows require no HTTP.
@@ -342,7 +348,9 @@ def _drain(client, store, ceiling, selection=None):
             job = _due_job(store, time.time(), selection)
             if job is None:
                 return None
-            stop = _acquire(client, store, job)
+            outcome, stop = _acquire(client, store, job)
+            if stop is None or stop.reason != 'request_reserve' or outcome != 'stopped':
+                results[outcome] += 1
             if stop:
                 return stop
         return _DrainStop("local_job_limit") if _due_job(store, time.time(), selection) else None
@@ -363,11 +371,18 @@ def _queue_status(store):
 def run_queue(client, store, **options):
     """Run acquisition under the caller's lock, then drain provider-free work."""
     from .match_work import after_acquisition
+    from .sync_outcome import qualify
 
+    report = None
     try:
         report = _run_acquisition(client, store, **options)
     finally:
         local = after_acquisition(store)
+    if local and not options.get('scheduled'):
+        from .auto_link import after_sync
+
+        local['automatic_linking'] = after_sync(store, local['matching'],
+                                                qualify([('strava', 'ok', report)]))
     return {**report, **local}
 
 
@@ -381,11 +396,13 @@ def _run_acquisition(client, store, *, window_bounds, per_page, max_pages, sched
         drain_interrupted = False
         window = None
         persisted = pages = 0
+        resumed = False
+        first, second = Counter(), Counter()
         if window_bounds is not None:
             lane = "scheduled" if scheduled else "manual"
-            window = _window(store, *window_bounds, per_page, lane, reconcile=reconcile)
+            window, resumed = _window(store, *window_bounds, per_page, lane, reconcile=reconcile)
             if window["state"] == "partial":
-                drained = _drain(client, store, math.ceil(budget.limit / 2))
+                drained = _drain(client, store, math.ceil(budget.limit / 2), results=first)
                 if drained is not None:
                     stop = drained.reason if drained.reason != "request_reserve" else None
                     provider_failure = drained.provider_failure
@@ -414,7 +431,7 @@ def _run_acquisition(client, store, *, window_bounds, per_page, max_pages, sched
                             (stop or "page_cap", window["id"]),
                         ).fetchone()
         if stop not in GLOBAL_STOPS and not drain_interrupted:
-            drained = _drain(client, store, budget.limit, selection)
+            drained = _drain(client, store, budget.limit, selection, results=second)
             if drained is not None:
                 stop = drained.reason
                 provider_failure = drained.provider_failure or provider_failure
@@ -438,6 +455,15 @@ def _run_acquisition(client, store, *, window_bounds, per_page, max_pages, sched
             }
         return {
             "provider": "strava", "persisted": persisted, "coverage": coverage,
+            "invocation": {
+                "window_id": coverage.get("window_id"),
+                "bounds": coverage.get("requested_bounds"),
+                "resumed": resumed, "pages_committed": pages,
+                "before_discovery": dict(sorted(first.items())),
+                "after_discovery": dict(sorted(second.items())),
+                "before_discovery_attempted": sum(first.values()),
+                "after_discovery_attempted": sum(second.values()),
+            },
             "queue": _queue_status(store), "stop_reason": stop,
             "provider_failure": stop if stop in PROVIDER_STOPS else provider_failure,
             "cooldown_until": cooldown if cooldown > time.time() else None,

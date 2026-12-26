@@ -118,6 +118,7 @@ class StravaClient:
         self.store = None
         self.attempt_ceiling: int | None = None
         self.before_get = None
+        self.observed_retryable_failure = False
         self._cooldown = 0.0
 
     @contextmanager
@@ -284,6 +285,7 @@ class StravaClient:
 
     def _get(self, path: str, params: dict | None = None) -> Any:
         observed_failure = None
+        self.observed_retryable_failure = False
         for attempt in range(3):
             try:
                 self._check_cooldown()
@@ -299,6 +301,7 @@ class StravaClient:
                 self._check_error(response)
                 return self._json(body)
             if self.budget is not None:
+                self.observed_retryable_failure = True
                 if status in TRANSIENT_STATUSES:
                     observed_failure = "provider_error"
                 try:

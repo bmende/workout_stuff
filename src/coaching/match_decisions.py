@@ -404,3 +404,101 @@ def _review(db, action, subject, *, option=None, apply=None, text_details=False,
         raise MatchError('Preview is stale; review current values before applying')
     activity, decision = _apply(db, reviewed, pair, key, token)
     return dict(action=action, activity_id=activity, decision_id=decision, replayed=False)
+
+
+def auto_veto(db, pair):
+    if _rejection(db, pair, '') is not None:
+        return 'prior_rejection'
+    if db.execute('SELECT 1 FROM auto_link_undos WHERE source_low=? AND source_high=?',
+                  sorted(pair)).fetchone():
+        return 'undo_suppression'
+    manual = db.execute('''SELECT 1 FROM match_decisions d WHERE action='unlink'
+                           AND subject_id IN (?,?) AND NOT EXISTS (
+                             SELECT 1 FROM auto_link_undos u WHERE d.id IN
+                               (u.unlink_nonprimary_id,u.unlink_primary_id)) LIMIT 1''', pair)
+    if manual.fetchone():
+        return 'manual_unlink'
+    return None
+
+
+def apply_auto(namespace, assessment_id, *, deadline):
+    """Revalidate and apply a fresh create inside the held writer namespace."""
+    from time import monotonic
+
+    from .auto_link import evaluate
+
+    with namespace.connection() as db:
+        db.execute('BEGIN IMMEDIATE')
+        proposal, reason = evaluate(db, assessment_id, require_enabled=True, deadline=deadline)
+        if reason:
+            return None, reason
+        preview, guard, pair, key = _pair_preview(db, 'confirm', assessment_id, None, queue=True)
+        after = preview['canonical_after']
+        if (after['activity_id'] is not None or preview['canonicals_before']
+                or after['primary_source_id'] != proposal['primary_source_id']):
+            return None, 'matching_changed'
+        nonce = db.execute('SELECT nonce FROM match_review_identity WHERE id=1').fetchone()[0]
+        token = _digest(['auto-confirm-v1', nonce, proposal, guard])
+        reviewed = dict(action='confirm', subject_id=assessment_id, option_source_id=None,
+                        **preview)
+        if monotonic() >= deadline:
+            return None, 'time_budget'
+        activity, decision = _apply(db, reviewed, pair, key, token)
+        db.execute('INSERT INTO auto_link_audit VALUES (?,?,?,?,?,?,?)', (
+            decision, assessment_id, activity, proposal['primary_source_id'],
+            proposal['policy_version'], json_text(proposal['corroboration']),
+            json_text(_canonical(db, activity)),
+        ))
+        return dict(**proposal, decision_id=decision, activity_id=activity), None
+
+
+def undo_auto(store, decision_id, *, apply=None):
+    """Preview or atomically undo an unchanged automatic create."""
+    if not _id(decision_id) or (apply is not None and not valid_token(apply)):
+        raise MatchError('Invalid automatic undo arguments')
+    with _namespace(store, store.path.parent, lock=apply is not None) as namespace:
+        with namespace.connection() as db:
+            db.execute('BEGIN' if apply is None else 'BEGIN IMMEDIATE')
+            return _undo_auto(db, decision_id, apply)
+
+
+def _undo_auto(db, decision_id, apply):
+    audit = db.execute('SELECT * FROM auto_link_audit WHERE decision_id=?',
+                       (decision_id,)).fetchone()
+    if audit is None:
+        raise MatchError('Local automatic decision not found')
+    activity = audit['activity_id']
+    original = dict(action='auto_undo', decision_id=decision_id, activity_id=activity)
+    undone = db.execute('SELECT * FROM auto_link_undos WHERE decision_id=?',
+                        (decision_id,)).fetchone()
+    if undone is not None:
+        if apply is not None and not compare_digest(apply, undone['preview_token']):
+            raise MatchError('Automatic undo preview is stale')
+        receipts = [undone['unlink_nonprimary_id'], undone['unlink_primary_id']]
+        return dict(**original, status='already_undone', replayed=apply is not None,
+                    unlink_decision_ids=receipts)
+    current = _canonical(db, activity)
+    pair = sorted(_pair(_assessment(db, audit['assessment_id'])))
+    primary = audit['primary_source_id']
+    if (json_text(current) != audit['canonical_json'] or current['source_ids'] != pair
+            or not current['active'] or current['primary_source_id'] != primary
+            or current['revision'] != decision_id):
+        raise MatchError('Automatic group changed; review it and use explicit manual unlink '
+                         'and primary selection instead')
+    nonce = db.execute('SELECT nonce FROM match_review_identity WHERE id=1').fetchone()[0]
+    token = _digest(['auto-undo-v1', nonce, decision_id, current])
+    if apply is None:
+        return dict(**original, source_ids=pair, primary_source_id=primary, preview_token=token)
+    if not compare_digest(apply, token):
+        raise MatchError('Automatic undo preview is stale')
+    nonprimary, = (source for source in pair if source != primary)
+    receipts = []
+    for source in (nonprimary, primary):
+        proposal, guard, _, _ = _lifecycle_preview(db, 'unlink', source, None)
+        reviewed = dict(action='unlink', subject_id=source, option_source_id=None, **proposal)
+        unlink_token = _digest(['auto-undo-unlink-v1', token, reviewed, guard])
+        _, receipt = _apply(db, reviewed, (), None, unlink_token)
+        receipts.append(receipt)
+    db.execute('INSERT INTO auto_link_undos VALUES (?,?,?,?,?,?)',
+               (decision_id, *receipts, *pair, token))
+    return dict(**original, status='undone', replayed=False, unlink_decision_ids=receipts)

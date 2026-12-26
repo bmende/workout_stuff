@@ -68,6 +68,19 @@ def add_arguments(sub):
     for name in ('drain', 'reconcile'):
         local = actions.add_parser(name, help='process retained evidence without provider access')
         local.add_argument('--limit', type=_local_id, default=DEFAULT_SOURCES)
+    automatic = actions.add_parser('auto-link', help='inspect or opt into automatic linking')
+    mode = automatic.add_mutually_exclusive_group()
+    mode.add_argument('--dry-run', action='store_true',
+                      help='inspect a read-only snapshot; does not enable linking')
+    mode.add_argument('--enable', action='store_true',
+                      help='authorize linking now offline and on future qualifying syncs, '
+                           'including an already configured scheduled caller')
+    mode.add_argument('--disable', action='store_true', help='stop future automatic links')
+    automatic.add_argument('--json', action='store_true', help='show machine-readable output')
+    undo = actions.add_parser('auto-undo', help='preview or undo an automatic decision')
+    undo.add_argument('id', type=_local_id, metavar='DECISION_ID')
+    undo.add_argument('--apply', type=_token, metavar='PREVIEW_TOKEN')
+    undo.add_argument('--json', action='store_true', help='show machine-readable output')
     work = actions.add_parser('work', help='show local matching processing status')
     work.add_argument('--limit', type=_local_id, default=DEFAULT_SOURCES)
     work.add_argument('--after', type=_local_id, default=0)
@@ -167,6 +180,22 @@ def run(args):
         elif args.match_action in ('drain', 'reconcile'):
             output = drain_matching(store, limit=args.limit, migrate=True,
                                     reconcile=args.match_action == 'reconcile')
+        elif args.match_action == 'auto-link':
+            from .auto_link import inspect, set_enabled
+
+            if args.enable or args.disable:
+                output = set_enabled(store, args.enable)
+            else:
+                output = inspect(store, dry_run=args.dry_run)
+            if not args.json:
+                from .auto_link import text_report
+
+                print(text_report(output))
+                return 0
+        elif args.match_action == 'auto-undo':
+            from .match_decisions import undo_auto
+
+            output = undo_auto(store, args.id, apply=args.apply)
         elif args.match_action == 'work':
             output = work_status(store, limit=args.limit, after=args.after)
         elif args.match_action == 'list':

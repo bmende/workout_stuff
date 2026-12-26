@@ -102,6 +102,7 @@ class Scheduler:
                     ).fetchall()
                 from .match_work import defer_callback_matching, sync_matching
 
+                attempted = []
                 for row in rows:
                     provider = row["provider"]
                     if any(
@@ -178,9 +179,16 @@ class Scheduler:
                                 (retry_at.isoformat(), count, encoded, provider),
                             )
                         outcome[provider] = "failed"
+                    attempted.append((provider, outcome[provider], report))
                     if include_reports and report is not None:
                         outcome[provider] = {"outcome": outcome[provider], "report": report}
                 local = sync_matching(self.store)
+                from .auto_link import after_sync
+                from .sync_outcome import qualify
+
+                automatic = after_sync(self.store, local, qualify(attempted))
+                if include_reports and automatic['enabled'] is True:
+                    outcome['automatic_linking'] = automatic
                 if include_reports and (local.get('admitted') or local.get('more')
                                         or local.get('stop')):
                     outcome['matching'] = local

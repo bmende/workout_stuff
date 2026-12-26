@@ -1,5 +1,18 @@
 # Acquisition implementation checkpoint
 
+## Schema 16: separately opted-in automatic linking
+
+The earlier manual-only checkpoint below remains historical. Schema 16 starts off and
+only permits policy v1 to create a new canonical from two unlinked sources. The policy
+rechecks current High evidence, mutual uniqueness, selected starts across the saved
+library, decision history, and independent trace agreement in the guarded write
+transaction. Automatic confirmations and undos retain ordinary decision receipts and
+immutable provenance. An undo suppresses the pair for future automation, not manual review.
+
+Activation is a separate local command; synthetic verification does not enable a real
+store. Keep external scheduling and deployment gated on a verified recovery rehearsal
+and the non-root container persistence check.
+
 ## Available commands
 
 - `coaching strava activities` (latest 10)

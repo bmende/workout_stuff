@@ -138,9 +138,10 @@ def _next_job(db):
     return (refresh or active) if refresh_turn else (active or refresh)
 
 
-def _run(namespace, limit, reconcile, *, deadline=None):
-    batch_deadline = time.monotonic() + ADMISSION_SECONDS
-    deadline = batch_deadline if deadline is None else min(batch_deadline, deadline)
+def _run(namespace, limit, reconcile, *, deadline=None, stop_on_failure=False):
+    if deadline is None or not stop_on_failure:
+        batch_deadline = time.monotonic() + ADMISSION_SECONDS
+        deadline = batch_deadline if deadline is None else min(batch_deadline, deadline)
     report = dict(processed=0, assessments=0, evidence={}, exhausted=0, errors=0, admitted=0,
                   refresh_admitted=0)
     with namespace.connection() as db:
@@ -173,6 +174,9 @@ def _run(namespace, limit, reconcile, *, deadline=None):
                 db.execute("UPDATE match_work SET state='exhausted',reason='attempt_limit' "
                            "WHERE source_id=?", (source,))
                 report['exhausted'] += 1
+                if stop_on_failure:
+                    report['stop'] = 'exhausted_work'
+                    break
                 continue
             db.execute('''UPDATE match_work SET state='processing', attempts=attempts+1,
                           served=(SELECT coalesce(max(served),0)+1 FROM match_work),
@@ -186,6 +190,9 @@ def _run(namespace, limit, reconcile, *, deadline=None):
                 db.execute("UPDATE match_work SET reason='processing_error' WHERE source_id=?",
                            (source,))
             report['errors'] += 1
+            if stop_on_failure:
+                report['stop'] = 'processing_error'
+                break
             continue
         report['processed'] += 1
         report['assessments'] += count

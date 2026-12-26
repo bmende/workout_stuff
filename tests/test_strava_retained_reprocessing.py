@@ -70,7 +70,7 @@ def test_cli_replays_schema_13_without_network_or_history_mutation(legacy, monke
     result = json.loads(capsys.readouterr().out)
     current = strava_snapshots.current_strava_snapshot(instance, source)
     assert result == [dict(source_id=source, status='derived', snapshot_id=current['id'])]
-    assert _rows(instance, 'SELECT max(version) FROM schema_migrations') == [(15,)]
+    assert _rows(instance, 'SELECT max(version) FROM schema_migrations') == [(16,)]
     assert _rows(instance, 'SELECT * FROM strava_fetches ORDER BY id') == fetches
     assert _rows(instance, 'SELECT * FROM component_acquisitions ORDER BY id') == raw
     assert _rows(instance, 'SELECT * FROM strava_last_good_fetches ORDER BY component') == heads

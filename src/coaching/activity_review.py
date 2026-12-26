@@ -1,12 +1,8 @@
 """Read frozen canonical values alongside explicitly linked local evidence."""
 
-import json
-from datetime import UTC, datetime
-
-from .acquisition_storage import EVIDENCE_SCHEMA_VERSION, _sha256, normalize_evidence
 from .activity_detailed_review import detailed_source
 from .coros_maintenance_schema import has_current_fit
-from .match_decisions import _canonical, _class
+from .match_decisions import _canonical
 from .match_service import (
     NORMALIZATION_RULES,
     MatchError,
@@ -18,46 +14,9 @@ from .match_service import (
     _summary_data,
     _timestamp,
 )
-
-# Only known timing caveats are relevant to these summary observations. Do not
-# emit arbitrary diagnostics or present sample coverage as part of this review.
-_TIMING_LIMITATIONS = {
-    'fit_compatibility_native_fields_only', 'fit_timer_duration_conflict',
-    'fit_timer_unobserved', 'strava_moving_time_conflict', 'no_observed_active_time',
-}
-
-
-def _iso(timestamp):
-    if timestamp is not None:
-        try:
-            return datetime.fromtimestamp(timestamp, UTC).isoformat()
-        except (ValueError, OverflowError, OSError):
-            pass
-    return None
-
-
-def _observations(data):
-    duration = data['timer_or_moving_s']
-    kind = data['state_kind']
-    return dict(sport=data['sport'], sport_class=_class(data),
-                started_at_utc=_iso(data['start']), distance_m=data['distance_m'],
-                ended_at_utc=_iso(data['end']), elapsed_seconds=data['elapsed_s'],
-                moving_seconds=duration if kind == 'moving' else None,
-                timer_seconds=duration if kind == 'timer' else None,
-                projected_timer_seconds=duration if kind is None else None)
-
-
-def _projected_summary(row):
-    payload = row['payload']
-    version = row['evidence_schema_version']
-    if version != EVIDENCE_SCHEMA_VERSION or not isinstance(payload, str):
-        return None
-    try:
-        if _sha256(f'matching-evidence-v{version}:{payload}') == row['matching_fingerprint']:
-            return normalize_evidence(json.loads(payload))
-    except (ValueError, TypeError, OverflowError, RecursionError):
-        pass
-    return None
+from .selected_evidence import TIMING_LIMITATIONS as _TIMING_LIMITATIONS
+from .selected_evidence import observations as _observations
+from .selected_evidence import projected_summary as _projected_summary
 
 
 def _source_review(db, source):
