@@ -84,6 +84,9 @@ def parser() -> argparse.ArgumentParser:
     from .weekly_cli import add_arguments as add_weekly_arguments
 
     add_weekly_arguments(sub)
+    from .recovery import add_arguments as add_recovery_arguments
+
+    add_recovery_arguments(sub)
     fit_import = sub.add_parser("import-fit", help="import an explicit local FIT or FIT.GZ file")
     fit_import.add_argument("path", type=Path)
     fit_review = sub.add_parser("review-fit", help="review a stored original FIT by SHA-256")
@@ -499,6 +502,12 @@ def _review_fit_command(args) -> int:
 def main(argv: list[str] | None = None) -> int:
     command_parser = parser()
     args, extras = command_parser.parse_known_args(argv)
+    if args.command in {'backup-local', 'restore-local'}:
+        from .recovery import run
+
+        if extras:
+            command_parser.error('invalid local recovery arguments (see --help)')
+        return run(args)
     if args.command == 'review-week':
         from .weekly_cli import run
 
@@ -523,10 +532,16 @@ def main(argv: list[str] | None = None) -> int:
         command_parser.error("status --provider requires --verify")
     maintenance = args.command in {"strava-reset", "strava-refresh", "strava-reconcile"}
     try:
-        settings = (
-            Settings.from_environment(load_provider_credentials=False)
-            if args.command == "strava-reset" else Settings.from_environment()
-        )
+        local = Settings.from_environment(load_provider_credentials=False)
+        directory = args.data_dir.expanduser() if args.data_dir else local.data_dir
+        if (directory / 'offline-config.toml').is_file():
+            if args.command not in {'sync-status', 'totals'}:
+                print('Offline restore: this command is disabled.', file=sys.stderr)
+                return 1
+            settings = local
+        else:
+            settings = (local if args.command in {'strava-reset', 'sync-status'}
+                        else Settings.from_environment())
         if args.data_dir:
             settings = type(settings)(
                 args.data_dir.expanduser(),

@@ -538,6 +538,10 @@ rotating-token storage, read-only Strava API access, COROS MCP schema discovery,
 safe FIT download policy, local FIT import, deterministic FIT/stream review,
 and provenance-only comparison. No command sends data to a model provider.
 
+Before relying on unattended sync, follow the [private local recovery checklist](docs/local-recovery.md)
+with `coaching backup-local` and `coaching restore-local`. Rehearse with the working clone offline;
+leave the archive untouched and keep scheduling gated until the real restore and Docker checks pass.
+
 Scheduled work is disabled by default. An external scheduler—not this program—
 must invoke it, for example:
 

@@ -343,6 +343,8 @@ def _report():
 
 
 def set_enabled(store, enabled):
+    if enabled and (store.path.parent / 'offline-config.toml').is_file():
+        raise matching.MatchError('Automatic linking cannot be enabled in an offline restore.')
     report = _report()
     deadline = time.monotonic() + ADMISSION_SECONDS
     if enabled:

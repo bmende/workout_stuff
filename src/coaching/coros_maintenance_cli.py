@@ -101,6 +101,10 @@ def run(args, extras):
     try:
         settings = Settings.from_environment(load_provider_credentials=False)
         directory = (args.data_dir or settings.data_dir).expanduser()
+        if ((directory / 'offline-config.toml').is_file()
+                and action not in {'fit-orphans', 'refresh-status'}):
+            print('Offline restore: this command is disabled.', file=sys.stderr)
+            return 1
         store = Store(directory / settings.database_path.name)
     except (OSError, ValueError, TypeError, AttributeError, RuntimeError):
         print('configuration_unavailable', file=sys.stderr)
