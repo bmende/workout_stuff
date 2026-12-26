@@ -143,6 +143,22 @@ def test_canonical_conflicts_and_resolved_without_mutation(store):
         assert db.execute("SELECT COUNT(*) FROM source_links").fetchone()[0] == 3
 
 
+def test_linked_pair_with_conflicting_evidence_stays_low(store):
+    source, _ = strava(store)
+    conflicting = coro(store, "conflicting", different=True)
+    activity = store.create_activity("cycling", START, 600)
+    with store.connection() as db:
+        db.executemany("INSERT INTO source_links VALUES (?, ?, ?)",
+                       [(source, activity, START), (conflicting, activity, START)])
+    result = results(store, source)[conflicting]
+    assert result["eligibility"] == "already_resolved"
+    assert result["support"] == ["close_utc_bounds"]
+    assert result["contradictions"] == [
+        "conflicting_distance_progression", "conflicting_heart_rate",
+    ]
+    assert result["confidence"] == "low" and result["plausible_count"] == 0
+
+
 def test_versions_idempotence_irrelevant_refresh_and_append_only(store):
     source, first = strava(store)
     opponent = coro(store, "match")

@@ -593,6 +593,28 @@ link application occurred. Verification: 982 passed, two environment skips; revi
 findings concerning source conflicts and fallback labeling were corrected and
 independently rechecked before reassessment.
 
+## Confidence after confirmation
+
+`local-match-v3` separates evidence confidence from decision eligibility. A pair
+already linked to the same canonical activity can retain High when its timing and
+evidence support it, but remains non-plausible for new-candidate competition.
+Actual contradictions still produce Low. Rules-version freshness invalidates old
+assessments without rewriting them, and v2 history remains readable.
+
+A verified-backup, provider-free refresh processed 36 work items with no errors.
+Its initial verification failed because it required the entire normalized table
+to remain identical. Subsequent read-only comparison against that same backup
+established six valid additions, with no modified or deleted normalized rows.
+Those acquisitions already existed before the refresh; each addition matched a
+local no-save rebuild and verified current input. All protected tables were
+unchanged, all old assessments survived, and 16 v3 assessments were appended.
+Both existing linked pairs now have current High assessments, remain
+already-resolved/non-plausible, and have HR and distance trace comparisons.
+The original failed verification report was not overwritten or called successful.
+No second mutating refresh was needed. Automated verification: 1,001 passed,
+two environment skips; independent code review passed. No real link, decision,
+provider acquisition or scheduling change was made by this fix.
+
 ## Explicit connection verification and isolated review check
 
 Ordinary `coaching status` remains offline and does not initialize or migrate the

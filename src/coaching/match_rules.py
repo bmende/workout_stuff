@@ -4,7 +4,7 @@ from bisect import bisect_left
 from math import ceil, floor
 from statistics import median
 
-RULES_VERSION = "local-match-v2"
+RULES_VERSION = "local-match-v3"
 WINDOW_SECONDS = 300
 TIGHT_TIME_SECONDS = 20
 MAX_DURATION = 7 * 86400
@@ -181,11 +181,13 @@ def compare(a, b, links):
 
     resolved = links[0] is not None and links[0] == links[1]
     eligibility = "already_resolved" if resolved else "ineligible" if hard else "eligible"
-    plausible = eligibility == "eligible" and residuals["utc_start_s"] is not None
+    # A linked pair still has match evidence, but no longer competes for a link.
+    can_score = not hard and residuals["utc_start_s"] is not None
+    plausible = eligibility == "eligible" and can_score
     confidence = "low"
-    if plausible and tight_timing:
+    if can_score and tight_timing:
         confidence = "high"
-    elif plausible and close_start and residuals["utc_end_s"] is not None:
+    elif can_score and close_start and residuals["utc_end_s"] is not None:
         confidence = "medium"
     return dict(eligibility=eligibility, plausible=plausible, confidence=confidence,
                 provisional=not tight_timing, residuals=residuals, coverage=series,

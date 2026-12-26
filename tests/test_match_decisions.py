@@ -88,22 +88,33 @@ def test_meaningful_evidence_change_reassesses_rejection(store, pair):
     assert count(store, "source_links") == 0
 
 
-def test_rules_only_reassessment_preserves_visible_rejection(store, monkeypatch):
+@pytest.mark.parametrize("old_version", ["local-match-v1", "local-match-v2"])
+def test_rules_only_reassessment_preserves_visible_rejection(store, monkeypatch, old_version):
     source, _ = strava(store)
     candidate = coro(store, "match")
     with monkeypatch.context() as old:
-        old.setattr(match_service, "RULES_VERSION", "local-match-v1")
+        old.setattr(match_service, "RULES_VERSION", old_version)
         ident = assessment(store, source, candidate)
-        execute(store, "reject", ident)
+        token = review(store, "confirm", ident)["preview_token"]
+    assert show(store, ident)["decision"]["status"] == "reassessment_required"
+    with pytest.raises(MatchError, match="stale"):
+        review(store, "confirm", ident, apply=token)
+    with monkeypatch.context() as old:
+        old.setattr(match_service, "RULES_VERSION", old_version)
+        receipt = execute(store, "reject", ident)
     query = 'SELECT * FROM match_assessments WHERE id=?'
     with store.connection() as db:
         before = tuple(db.execute(query, (ident,)).fetchone())
     current = assessment(store, source, candidate)
     assert current != ident
-    for item in (ident, current):
-        assert show(store, item)["decision"]["status"] == "rejected"
+    for item, version in ((ident, old_version), (current, "local-match-v3")):
+        view = show(store, item)
+        assert view["rules_version"] == version
+        assert view["decision"]["status"] == "rejected"
+        assert view["decision"]["prior_rejection_id"] == receipt["decision_id"]
     with store.connection() as db:
         assert tuple(db.execute(query, (ident,)).fetchone()) == before
+    assert count(store, "source_links") == 0
 
 
 @pytest.mark.parametrize("action", ["confirm", "reject"])
@@ -344,12 +355,16 @@ def test_match_cli_apply_and_replay(store, pair, capsys):
         assert count(store, "match_decisions") == 1 and count(store, "activities") == 1
 
 
-def test_already_resolved_reassessment_does_not_append_decisions(store, pair):
+def test_resolved_reassessment_preserves_confidence_without_appending_decisions(store, pair):
     source, candidate, ident = pair
+    before = show(store, ident)
+    assert before["eligibility"] == "eligible" and before["confidence"] == "high"
     token = review(store, "confirm", ident)["preview_token"]
     receipt = review(store, "confirm", ident, apply=token)
     for current in (assessment(store, source, candidate), assessment(store, candidate, source)):
-        assert show(store, current)["decision"]["status"] == "already_resolved"
+        view = show(store, current)
+        assert view["decision"]["status"] == "already_resolved"
+        assert view["confidence"] == "high" and view["plausible_count"] == 0
         for apply in (None, "0" * 64):
             with pytest.raises(MatchError, match="already resolved"):
                 review(store, "confirm", current, apply=apply)

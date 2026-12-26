@@ -43,6 +43,41 @@ def test_manual_arrival_orders_produce_detailed_current_suggestion(local, first,
     assert all(secret not in out for secret in (LABEL, str(REMOTE_ID), 'snapshot', 'sha256'))
 
 
+def test_linked_pair_reassessment_refreshes_rules_without_changing_links(local, monkeypatch):
+    store, client, invoke, _, calls = local
+    with monkeypatch.context() as old:
+        old.setattr(match_service, 'RULES_VERSION', 'local-match-v2')
+        strava(store, client)
+        coros(store, invoke)
+        before = pair(store)
+        assert before['assessment_status'] == 'current'
+        assert before['eligibility'] == 'eligible' and before['confidence'] == 'high'
+        ident = before['id']
+        token = review(store, 'confirm', ident)['preview_token']
+        review(store, 'confirm', ident, apply=token)
+        assert not drain_matching(store)['more']
+        linked = pair(store)
+        assert linked['eligibility'] == 'already_resolved'
+        assert linked['rules_version'] == 'local-match-v2'
+        assert linked['assessment_status'] == 'current'
+
+    query = 'SELECT * FROM source_links ORDER BY source_record_id'
+    with store.connection() as db:
+        original_links = [tuple(row) for row in db.execute(query)]
+    provider_calls = list(calls)
+    assert pair(store)['assessment_status'] == 'stale'
+    assert not drain_matching(store)['more']
+    after = pair(store)
+    assert after['id'] != linked['id'] and after['rules_version'] == 'local-match-v3'
+    assert after['assessment_status'] == 'current'
+    assert after['confidence'] == 'high' and after['eligibility'] == 'already_resolved'
+    assert after['decision']['status'] == 'already_resolved'
+    assert show(store, after['id'])['plausible_count'] == 0
+    with store.connection() as db:
+        assert [tuple(row) for row in db.execute(query)] == original_links
+    assert calls == provider_calls
+
+
 def test_refresh_rejection_and_loss_of_current_head(local, monkeypatch):
     store, client, invoke, controls, _ = local
     strava(store, client)

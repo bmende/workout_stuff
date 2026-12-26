@@ -40,7 +40,7 @@ def _view(row, details=False):
     version = row["rules_version"]
     result = _object(row["payload"])
     view = dict(historical=True, rules_version=version if version in (
-        "local-match-v1", matching.RULES_VERSION) else None)
+        "local-match-v1", "local-match-v2", matching.RULES_VERSION) else None)
     for key in ("id", "source_id", "candidate_id", "source_normalized_id",
                 "candidate_normalized_id", "source_summary_id", "candidate_summary_id"):
         view[key] = row[key] if _id(row[key]) else None
