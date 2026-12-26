@@ -65,14 +65,25 @@ class Scheduler:
                 """SELECT provider,enabled,next_due_at,retry_after_at,retry_count,
                 last_started_at,last_outcome,checkpoint_json FROM sync_attempts ORDER BY provider"""
             ).fetchall()
-        status = {}
+        # An absent scheduling row means disabled, not an unsupported provider.
+        # Supply display defaults without inserting or enabling anything.
+        status = {
+            provider: {
+                "provider": provider, "enabled": False, "configured": False,
+                "next_due_at": None, "retry_after_at": None, "retry_count": 0,
+                "last_started_at": None, "last_outcome": None,
+            }
+            for provider in self.PROVIDERS
+        }
         for row in rows:
             item = dict(row)
             checkpoint = json.loads(item.pop("checkpoint_json"))
             report = _provider_report(row["provider"], checkpoint)
             if report is not None:
                 item["report"] = report
-            status[row["provider"]] = {**item, "enabled": bool(item["enabled"])}
+            status[row["provider"]] = {
+                **item, "enabled": bool(item["enabled"]), "configured": True,
+            }
         return status
 
     def run_due(

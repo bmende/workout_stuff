@@ -59,7 +59,8 @@ def test_coros_explicit_pair_required_and_legacy_unchanged(action, command):
 def test_nested_sync_status_is_disabled_offline(tmp_path, capsys):
     assert main(["--data-dir", str(tmp_path / "data"), "sync", "status"]) == 0
     status = json.loads(capsys.readouterr().out)
-    assert status == {}  # No provider has been enabled/configured for scheduling.
+    assert set(status) == {'strava', 'coros'}
+    assert all(not entry['enabled'] and not entry['configured'] for entry in status.values())
     assert main(["--data-dir", str(tmp_path / "data"), "sync", "disable", "strava"]) == 0
     capsys.readouterr()
     assert main(["--data-dir", str(tmp_path / "data"), "sync", "status"]) == 0

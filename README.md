@@ -458,6 +458,12 @@ coaching sync disable strava
 coaching sync run-due
 ```
 
+`sync status` always lists both supported providers. An absent scheduling record
+is displayed as `enabled: false, configured: false`, with no previous outcome or
+due time. Here `configured` means a saved scheduling record exists, not that
+provider credentials are present or connectivity was verified. Displaying these
+defaults does not create scheduling records or enable acquisition.
+
 Authorized providers now have bounded seven-day summary jobs. An enabled provider
 without credentials reports `not_configured`. COROS jobs also attempt at most two
 missing FITs per run, using direct delivery only, for known running/cycling sport
