@@ -320,12 +320,15 @@ offline coverage only and remains disabled.
 
 ## Schema 11: guarded match decisions and canonical lifecycle
 
-Run `coaching init` to migrate an existing store. `matches confirm ASSESSMENT_ID`,
+Run `coaching init` to migrate an existing store. `matches confirm ASSESSMENT_ID`
+shows the preview and asks before applying when input and output are terminals.
+`confirm --preview`, `confirm --json`, and non-terminal `confirm` only preview unless
+an explicit `--apply` is used (which cannot be combined with `--preview`).
 `matches reject ASSESSMENT_ID`, `matches unlink SOURCE_ID`, and
-`matches primary ACTIVITY_ID --source SOURCE_ID` preview without making a decision.
-Repeat the same command and options with `--apply PREVIEW_TOKEN` to apply it. The
-preview shows the reviewed assessment (for pair decisions), associations, and exact
-canonical values, primary, and provenance before and after the proposed change.
+`matches primary ACTIVITY_ID --source SOURCE_ID` preview without prompting. To apply
+a preview token, repeat the same command and options with `--apply PREVIEW_TOKEN`.
+The preview shows the reviewed assessment (for pair decisions), associations, and
+exact canonical values, primary, and provenance before and after the proposed change.
 
 Apply takes the shared writer lock and rebuilds the proposal in an immediate SQLite
 transaction. Tokens bind to this store and command, the selected pair's current

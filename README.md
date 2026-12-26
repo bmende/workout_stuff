@@ -244,21 +244,30 @@ Summary-only results are provisional. To normalize a retained input offline, see
 `coaching evidence buildlocal --help`.
 
 ```sh
-coaching matches confirm ASSESSMENT_ID                    # preview only
-coaching matches confirm ASSESSMENT_ID --apply PREVIEW_TOKEN
+coaching matches confirm ASSESSMENT_ID                    # preview, then ask in a terminal
+coaching matches confirm ASSESSMENT_ID --preview          # preview only, even in a terminal
+coaching matches confirm ASSESSMENT_ID --json             # scriptable preview with token
+coaching matches confirm ASSESSMENT_ID --apply PREVIEW_TOKEN --json
 coaching matches reject ASSESSMENT_ID                     # preview only
 coaching matches unlink SOURCE_ID --replacement SOURCE_ID # only when replacing the primary
 coaching matches primary ACTIVITY_ID --source SOURCE_ID   # explicitly change the primary
 ```
 
 The confirmation preview shows whether it would create or attach to a canonical
-activity, the resulting primary and saved values, and the preview token. Use `--json`
-for JSON; `--text` is a compatibility alias for tables. These flags only change the display.
-To apply deliberately, repeat the same action and
-options with `--apply PREVIEW_TOKEN` after reviewing the output. `confirm`
-accepts `--primary SOURCE_ID` only for a new canonical;
-attachments never change existing values. `unlink` needs no replacement when removing a
-non-primary or the last source. See the [decision and lifecycle guide](docs/acquisition-progress.md#schema-11-guarded-match-decisions-and-canonical-lifecycle)
+activity and shows the resulting primary and saved values. With terminal input and
+output, `confirm` asks whether to apply the preview. Only `y` or `yes` applies it;
+pressing Enter leaves the match unchanged. No manual token is needed, and a preview
+that becomes stale while you decide is rejected. `--text` is an alias for the
+default table output.
+
+Without terminal input or output, or with `--json` or `--preview`, `confirm`
+only shows the preview and its token unless you explicitly pass `--apply`. To apply
+from a script, use the preview token with the same ID and options; `--apply` never
+prompts and cannot be combined with `--preview`. `confirm` accepts `--primary SOURCE_ID`
+only for a new canonical activity; attachments never change existing values.
+`reject`, `unlink`, and `primary` still require `--apply PREVIEW_TOKEN` to write.
+`unlink` needs no replacement when removing a non-primary or the last source. See the
+[decision and lifecycle guide](docs/acquisition-progress.md#schema-11-guarded-match-decisions-and-canonical-lifecycle)
 for stale previews, rejection history, and totals.
 
 ## Review a canonical activity

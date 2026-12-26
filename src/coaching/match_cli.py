@@ -81,9 +81,16 @@ def add_arguments(sub):
         ("confirm", "ASSESSMENT_ID", "--primary"), ("reject", "ASSESSMENT_ID", None),
         ("unlink", "SOURCE_ID", "--replacement"), ("primary", "ACTIVITY_ID", "--source"),
     ):
-        parser = actions.add_parser(action, help=f"preview or explicitly apply {action}")
+        help_text = ('review and confirm a match' if action == 'confirm'
+                     else f'preview or explicitly apply {action}')
+        parser = actions.add_parser(action, help=help_text)
         parser.add_argument("id", type=_local_id, metavar=target)
-        parser.add_argument("--apply", type=_token, metavar="PREVIEW_TOKEN")
+        apply_mode = parser.add_mutually_exclusive_group() if action == 'confirm' else parser
+        apply_mode.add_argument("--apply", type=_token, metavar="PREVIEW_TOKEN",
+                                help="apply a previously reviewed token without prompting")
+        if action == 'confirm':
+            apply_mode.add_argument('--preview', action='store_true',
+                                    help='show the proposal without prompting or applying')
         if option:
             parser.add_argument(option, dest="option", type=_local_id, metavar="SOURCE_ID",
                                 required=action == "primary")
@@ -165,6 +172,23 @@ def run(args):
         elif args.match_action == 'show':
             print(match_text(output, timezone=settings.timezone))
         else:
+            if (args.apply is None and not args.preview
+                    and sys.stdin.isatty() and sys.stdout.isatty()):
+                # review() has closed its database context before we wait for input.
+                print(confirmation_text(output, show_token=False), flush=True)
+                try:
+                    answer = input('Apply this match confirmation? [y/N] ')
+                except KeyboardInterrupt:
+                    print('\nMatch confirmation cancelled; no changes made.')
+                    return 130
+                except EOFError:
+                    print('\nMatch confirmation not applied; no changes made.')
+                    return 0
+                if answer.strip().lower() not in {'y', 'yes'}:
+                    print('Match confirmation not applied; no changes made.')
+                    return 0
+                output = review(store, 'confirm', args.id, option=args.option,
+                                apply=output['preview_token'])
             print(confirmation_text(output))
         return 0
     except MatchError as exc:

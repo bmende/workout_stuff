@@ -408,7 +408,7 @@ def match_text(match, *, timezone=None):
     status = match["decision"]["status"]
     lines += ["", f"Current decision: {_label(status, _DECISIONS)}"]
     if status in ("undecided", "reopened_evidence_changed") and _id(match["id"]):
-        lines.append(f"Preview only: coaching matches confirm {match['id']}")
+        lines.append(f"Review and confirm: coaching matches confirm {match['id']}")
     elif status in ("reassessment_required", "withdrawn"):
         lines.append("Inspect current evidence and reassess before deciding.")
     return "\n".join(lines)
@@ -443,7 +443,7 @@ def _canonical_lines(canonical, providers):
     ]
 
 
-def confirmation_text(result):
+def confirmation_text(result, *, show_token=True):
     if "decision_id" in result:
         status = "Previously applied" if result.get("replayed") else "Applied"
         return (
@@ -471,13 +471,14 @@ def confirmation_text(result):
             ),
         ]
     lines += _canonical_lines(after, providers)
-    token = result.get("preview_token")
-    lines += [
-        "",
-        f"Preview token: {token if isinstance(token, str) and valid_token(token) else _MISSING}",
-        "To apply deliberately, repeat the same confirm command and options with",
-        "--apply PREVIEW_TOKEN using the token above. --text only changes the display.",
-    ]
+    if show_token:
+        token = result.get("preview_token")
+        lines += [
+            "",
+            f"Preview token: {token if valid_token(token) else _MISSING}",
+            "To apply deliberately, repeat the same confirm command and options with",
+            "--apply PREVIEW_TOKEN using the token above (omit --preview).",
+        ]
     return "\n".join(lines)
 
 
