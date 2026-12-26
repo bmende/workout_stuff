@@ -286,6 +286,37 @@ assessment ID with `--apply`, `--primary`, or `--preview`. The queue scans at mo
 it cannot establish the chronological order within that budget. In that case, use
 `coaching matches list` and review individual assessment IDs.
 
+### Review a training week
+
+```bash
+coaching review-week
+coaching review-week --week 2024-12-30 --json
+coaching review-activity 42
+```
+
+The default is the last completed Monday–Sunday week in your configured timezone.
+Choose a Monday explicitly to inspect its prior week or the current partial week;
+the latter has no deltas. Canonical totals count each active activity once by its
+frozen start, sport and distance. Elapsed, moving and timer seconds are independent
+current observations from its primary confirmed source. Missing is not zero.
+
+The report shows a separate single-provider subtotal and combined counted training.
+Possible matches and sources without enough timing evidence are excluded from those
+totals and make them incomplete. A counterpart missing from the saved library may
+still arrive. Only canonical totals receive deltas, and only for metrics with full
+coverage in both weeks. Local activity IDs open `review-activity`; unlinked source IDs
+do not. The command opens an existing migrated store read-only; SQLite can still
+require accessible WAL sidecars. It does not fetch or refresh matching.
+
+Fabricated walkthrough: select `2024-12-30`, find a 5.60 km run under canonical
+workouts, and follow its displayed activity ID. A standalone run can show a valid
+frozen distance and unavailable duration (`no confirmed primary`). A Strava-only
+ride can appear in the separate counted subtotal; a nearby COROS candidate instead
+moves it to the unlinked review section. Select the preceding Monday to inspect its
+full list and reconcile the canonical comparison. Try the same locally with your
+last completed week and one neighboring week; do not share private workout details.
+Operator feedback is pending.
+
 ### Opt-in automatic linking
 
 ```bash

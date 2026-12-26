@@ -1,5 +1,23 @@
 # Deterministic review contract
 
+## Weekly review
+
+Monday boundaries are calculated separately in the configured timezone and converted
+ to UTC, so weeks crossing daylight saving transitions may not be 168 hours. A
+ workout belongs to the half-open interval containing its start. Active canonicals
+ contribute frozen sport and distance; duration fields are current observations from
+ the confirmed primary only, and are excluded if its current start cannot be reliably
+ assigned to that same week. Elapsed, moving and timer values are never substituted.
+
+Known sums show both contributors and missing workouts. An empty bucket has zero
+ exposure; a nonempty bucket with no valid values is unavailable. Deltas compare
+ canonical buckets only, and require complete metric coverage on both sides of two
+ completed weeks. Single-provider and combined totals describe the saved library;
+ nearby or unplaceable potential counterparts can make those totals incomplete.
+ The scan is limited to 50,000 canonical and 50,000 source rows, 2,000 selected
+ source observations and 64 MiB of selected payloads, 512 dated unlinked sources
+ and 512 match pairs. A capped match count does not override the canonical subtotal.
+
 All normalized storage uses metres, seconds, and UTC timestamps. Rendered dates
 use the configured display timezone. Raw payloads and FIT bytes are retained
 separately from normalized data, with source identity, acquisition time, and

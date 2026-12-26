@@ -81,6 +81,9 @@ def parser() -> argparse.ArgumentParser:
     status.add_argument("--verify", action="store_true", help="run read-only provider checks")
     status.add_argument("--provider", choices=("strava", "coros"), help="verify only this provider")
     add_match_arguments(sub)
+    from .weekly_cli import add_arguments as add_weekly_arguments
+
+    add_weekly_arguments(sub)
     fit_import = sub.add_parser("import-fit", help="import an explicit local FIT or FIT.GZ file")
     fit_import.add_argument("path", type=Path)
     fit_review = sub.add_parser("review-fit", help="review a stored original FIT by SHA-256")
@@ -496,6 +499,12 @@ def _review_fit_command(args) -> int:
 def main(argv: list[str] | None = None) -> int:
     command_parser = parser()
     args, extras = command_parser.parse_known_args(argv)
+    if args.command == 'review-week':
+        from .weekly_cli import run
+
+        if extras:
+            command_parser.error('invalid local review arguments (see --help)')
+        return run(args)
     if args.command in {"matches", "evidence", "review-activity"}:
         if extras:
             command_parser.error("invalid local review arguments (see --help)")

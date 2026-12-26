@@ -242,7 +242,7 @@ def _source(db, source):
     ).fetchone()
 
 
-def _pool(db, source, provider, anchor, link, limit):
+def _pool(db, source, provider, anchor, link, limit, *, selected_start=None):
     other = _PROVIDERS[provider]
     found = {}
     capped = False
@@ -287,9 +287,10 @@ def _pool(db, source, provider, anchor, link, limit):
                 record = _source(db, candidate)
                 if record is None or record[0] != other:
                     continue
-                selected_start = _input(db, candidate, other).data["start"]
-                if selected_start is not None and abs(selected_start - anchor) <= WINDOW_SECONDS:
-                    found[candidate] = abs(selected_start - anchor)
+                start = (_input(db, candidate, other).data['start'] if selected_start is None
+                         else selected_start(candidate))
+                if start is not None and abs(start - anchor) <= WINDOW_SECONDS:
+                    found[candidate] = abs(start - anchor)
     ids = sorted(found, key=lambda i: (-1 if found[i] is None else found[i], i))
     return ids[:limit], capped or len(ids) > limit
 
